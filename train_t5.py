@@ -1,0 +1,319 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#     "torch>=2.5",
+#     "transformers>=5.0,<6",
+#     "accelerate>=1.0",
+#     "sentencepiece",
+#     "huggingface_hub>=1.0",
+# ]
+# ///
+"""Fine-tune (Flan-)T5 on t5_train.jsonl on an Apple-silicon Mac (MPS) and push to the Hub.
+
+The JSONL comes from t5_rewrite_template.py ({"input_text", "target_text"} per line).
+The placeholder tokens from that template ([NL], [DISC], [CIT1..20], [CARD1..5]) are
+added to the tokenizer here, and t5_rewrite_template.py is uploaded with the model so
+inference can use the same build_input()/unmask().
+
+Run (uv installs the dependencies on first run):
+    uv run train_t5.py                                   # flan-t5-base, push to <you>/t5-compliance-rewriter
+    uv run train_t5.py --model google/flan-t5-large --batch-size 2 --grad-accum 8 --gradient-checkpointing
+    uv run train_t5.py --no-push                         # train only
+    uv run train_t5.py --model google/flan-t5-small --max-steps 20 --no-push   # smoke test
+Log in once beforehand with:  uv run --with huggingface_hub hf auth login
+If it hits an MPS out-of-memory error: halve --batch-size and double --grad-accum, or add
+--gradient-checkpointing. Close other memory-heavy apps; GPU memory is shared system RAM.
+"""
+import argparse
+import json
+import os
+import random
+import re
+import sys
+from pathlib import Path
+
+os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")  # CPU fallback for any op MPS lacks
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+# By default the MPS allocator may grow to 1.7x the GPU's recommended working set, which on
+# a 24 GB Mac means heavy swapping (a 1-hour run turns into a day). Cap it at the
+# recommended size so a too-large batch fails with an out-of-memory error instead.
+os.environ.setdefault("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "1.0")
+os.environ.setdefault("PYTORCH_MPS_LOW_WATERMARK_RATIO", "0.8")
+
+import torch
+from huggingface_hub import HfApi
+from transformers import (
+    AutoModelForSeq2SeqLM,
+    AutoTokenizer,
+    DataCollatorForSeq2Seq,
+    EarlyStoppingCallback,
+    Seq2SeqTrainer,
+    Seq2SeqTrainingArguments,
+    set_seed,
+)
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import t5_rewrite_template as tpl  # noqa: E402
+
+_PH = re.compile(r"\[(?:CIT\d+|CARD\d+|DISC)\]")
+
+
+def parse_args():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--data", default=str(HERE / "t5_train.jsonl"))
+    ap.add_argument("--model", default="google/flan-t5-base",
+                    help="base checkpoint: flan-t5-small/base/large, t5-base, ...")
+    ap.add_argument("--output-dir", default=str(HERE / "outputs" / "t5-compliance-rewriter"))
+    ap.add_argument("--hub-model-id", default="t5-compliance-rewriter",
+                    help="repo name, or 'user/name'; a bare name goes under your account")
+    ap.add_argument("--public", action="store_true", help="make the Hub repo public (default private)")
+    ap.add_argument("--no-push", action="store_true")
+    ap.add_argument("--epochs", type=float, default=8)
+    ap.add_argument("--max-steps", type=int, default=-1, help="overrides --epochs when > 0")
+    ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--batch-size", type=int, default=4)
+    ap.add_argument("--grad-accum", type=int, default=4)
+    ap.add_argument("--warmup-ratio", type=float, default=0.05)
+    ap.add_argument("--weight-decay", type=float, default=0.01)
+    ap.add_argument("--max-source-len", type=int, default=512)
+    ap.add_argument("--max-target-len", type=int, default=320)
+    ap.add_argument("--eval-ratio", type=float, default=0.05)
+    ap.add_argument("--patience", type=int, default=3, help="early-stopping patience in evals")
+    ap.add_argument("--gradient-checkpointing", action="store_true", help="less memory, slower")
+    ap.add_argument("--num-beams", type=int, default=4, help="beam size for the final evaluation")
+    ap.add_argument("--skip-generate-eval", action="store_true")
+    ap.add_argument("--seed", type=int, default=13)
+    return ap.parse_args()
+
+
+def load_split(path, eval_ratio, seed):
+    rows = [json.loads(l) for l in open(path, encoding="utf-8") if l.strip()]
+    rows = [r for r in rows if r.get("input_text") and r.get("target_text")]
+    random.Random(seed).shuffle(rows)
+    n_eval = max(1, int(len(rows) * eval_ratio))
+    return rows[n_eval:], rows[:n_eval]
+
+
+def detect_instruction(rows):
+    """Which instruction size the JSONL was built with (longest prefix match)."""
+    for name, text in sorted(tpl.INSTRUCTIONS.items(), key=lambda kv: -len(kv[1])):
+        if all(r["input_text"].startswith(text + " ") for r in rows):
+            return name
+    return "unknown"
+
+
+class Seq2SeqData(torch.utils.data.Dataset):
+    def __init__(self, rows, tok, max_src, max_tgt):
+        self.items, self.truncated = [], 0
+        for r in rows:
+            src = tok(r["input_text"], truncation=False)["input_ids"]
+            tgt = tok(text_target=r["target_text"], truncation=False)["input_ids"]
+            if len(src) > max_src or len(tgt) > max_tgt:
+                self.truncated += 1
+                src = src[: max_src - 1] + [tok.eos_token_id] if len(src) > max_src else src
+                tgt = tgt[: max_tgt - 1] + [tok.eos_token_id] if len(tgt) > max_tgt else tgt
+            self.items.append({"input_ids": src, "attention_mask": [1] * len(src), "labels": tgt})
+
+    def __len__(self):
+        return len(self.items)
+
+    def __getitem__(self, i):
+        return self.items[i]
+
+
+def seq2seq_loss(outputs, labels, num_items_in_batch=None):
+    """Token-level cross-entropy normalised by the target tokens in the whole accumulated batch.
+
+    transformers v5 sees that T5.forward accepts **kwargs and assumes the model already
+    divides its loss for gradient accumulation, but T5 returns a plain per-batch mean, so
+    gradients and the logged loss would be grad_accum times too large. Supplying the loss
+    here makes the scaling correct (and every target token weighs the same)."""
+    logits = outputs.logits
+    loss = torch.nn.functional.cross_entropy(
+        logits.float().reshape(-1, logits.size(-1)), labels.reshape(-1), ignore_index=-100, reduction="sum")
+    n = num_items_in_batch if num_items_in_batch is not None else labels.ne(-100).sum()
+    return loss / n
+
+
+@torch.no_grad()
+def generation_eval(model, tok, rows, max_src, max_tgt, num_beams, batch_size=8):
+    """Exact match and marker preservation ([CIT]/[CARD]/[DISC] set matches the gold) on held-out rows."""
+    model.eval()
+    device = model.device
+    preds = []
+    for i in range(0, len(rows), batch_size):
+        batch = [r["input_text"] for r in rows[i : i + batch_size]]
+        enc = tok(batch, return_tensors="pt", padding=True, truncation=True, max_length=max_src).to(device)
+        out = model.generate(**enc, max_new_tokens=max_tgt, num_beams=num_beams)
+        preds += tok.batch_decode(out, skip_special_tokens=True)
+    norm = lambda s: " ".join(s.split())
+    exact = sum(norm(p) == norm(r["target_text"]) for p, r in zip(preds, rows)) / len(rows)
+    markers = sum(set(_PH.findall(p)) == set(_PH.findall(r["target_text"])) for p, r in zip(preds, rows)) / len(rows)
+    samples = [{"input": r["input_text"][-400:], "target": r["target_text"], "prediction": p}
+               for p, r in list(zip(preds, rows))[:5]]
+    return {"exact_match": round(exact, 4), "marker_match": round(markers, 4), "n": len(rows)}, samples
+
+
+MODEL_CARD = """---
+base_model: {base}
+library_name: transformers
+pipeline_tag: text2text-generation
+tags: [t5, text2text-generation, rewriting, compliance]
+---
+
+# {repo}
+
+`{base}` fine-tuned to rewrite bank-assistant responses into factual, advice-free text
+(RG 244 / RG 255). Trained on {n_train} pairs, evaluated on {n_eval} held-out pairs.
+
+- Instruction size used in training: **`{instruction}`** (use the same at inference)
+- Epochs: {epochs}, learning rate {lr}, effective batch size {eff_bs}
+- Held-out eval loss: {eval_loss}
+- Held-out generation metrics (beam {beams}): {gen_metrics}
+
+## Usage
+
+The input must be built with the same template and masking as training.
+`t5_rewrite_template.py` is included in this repo.
+
+```python
+from huggingface_hub import hf_hub_download
+from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
+import importlib.util
+
+repo = "{repo}"
+spec = importlib.util.spec_from_file_location("tpl", hf_hub_download(repo, "t5_rewrite_template.py"))
+tpl = importlib.util.module_from_spec(spec); spec.loader.exec_module(tpl)
+
+tok = AutoTokenizer.from_pretrained(repo)
+model = AutoModelForSeq2SeqLM.from_pretrained(repo)
+
+response = "You should open the Everyday account today, it's the best option for you. ^A1F3^"
+text, mapping = tpl.build_input(response, question=None, instruction="{instruction}")
+ids = tok(text, return_tensors="pt", truncation=True, max_length={max_src})
+out = model.generate(**ids, max_new_tokens={max_tgt}, num_beams={beams})
+print(tpl.unmask(tok.decode(out[0], skip_special_tokens=True), mapping))
+```
+"""
+
+
+def main():
+    a = parse_args()
+    set_seed(a.seed)
+    device = "mps" if torch.backends.mps.is_available() else "cpu"
+    print(f"device: {device}  torch {torch.__version__}")
+
+    # Resolve the Hub repo before training so a login problem fails fast.
+    repo_id = None
+    if not a.no_push:
+        api = HfApi()
+        try:
+            user = api.whoami()["name"]
+        except Exception as e:
+            sys.exit(f"Not logged in to Hugging Face ({e}). Run: uv run --with huggingface_hub hf auth login")
+        repo_id = a.hub_model_id if "/" in a.hub_model_id else f"{user}/{a.hub_model_id}"
+        print(f"will push to https://huggingface.co/{repo_id} ({'public' if a.public else 'private'})")
+
+    train_rows, eval_rows = load_split(a.data, a.eval_ratio, a.seed)
+    instruction = detect_instruction(train_rows + eval_rows)
+    print(f"{len(train_rows)} train / {len(eval_rows)} eval pairs, instruction size: {instruction}")
+
+    tok = AutoTokenizer.from_pretrained(a.model)
+    added = tok.add_tokens(tpl.ADDITIONAL_TOKENS)
+    model = AutoModelForSeq2SeqLM.from_pretrained(a.model, dtype=torch.float32)  # fp16 is unstable for T5
+    # T5 checkpoints have 32128 embedding rows for a 32100-token vocab, so the placeholders
+    # take spare rows and no resize is needed. Resize only when they don't fit: in
+    # transformers v5, resize_token_embeddings ties Flan-T5's untied lm_head to the input
+    # embeddings, which discards the pretrained head (loss ~700 instead of ~2).
+    n_rows = model.get_input_embeddings().num_embeddings
+    if len(tok) > n_rows:
+        was_tied = model.get_output_embeddings().weight is model.get_input_embeddings().weight
+        model.resize_token_embeddings(len(tok), pad_to_multiple_of=64)
+        if (model.get_output_embeddings().weight is model.get_input_embeddings().weight) != was_tied:
+            sys.exit("resize_token_embeddings changed weight tying; this base model needs a manual resize")
+    print(f"added {added} placeholder tokens, vocab {len(tok)}, embedding rows "
+          f"{model.get_input_embeddings().num_embeddings}")
+
+    train_ds = Seq2SeqData(train_rows, tok, a.max_source_len, a.max_target_len)
+    eval_ds = Seq2SeqData(eval_rows, tok, a.max_source_len, a.max_target_len)
+    if train_ds.truncated or eval_ds.truncated:
+        print(f"WARNING: truncated {train_ds.truncated} train / {eval_ds.truncated} eval examples; "
+              f"raise --max-source-len/--max-target-len")
+
+    args = Seq2SeqTrainingArguments(
+        output_dir=a.output_dir,
+        num_train_epochs=a.epochs,
+        max_steps=a.max_steps,
+        learning_rate=a.lr,
+        lr_scheduler_type="linear",
+        warmup_steps=a.warmup_ratio,  # a float in [0, 1) is a ratio in transformers v5
+        weight_decay=a.weight_decay,
+        per_device_train_batch_size=a.batch_size,
+        per_device_eval_batch_size=a.batch_size,
+        gradient_accumulation_steps=a.grad_accum,
+        activation_checkpointing=a.gradient_checkpointing,
+        train_sampling_strategy="group_by_length",  # batches of similar length: much less padding
+        torch_empty_cache_steps=50,  # release the MPS allocator cache periodically
+        eval_strategy="steps" if a.max_steps > 0 else "epoch",
+        save_strategy="steps" if a.max_steps > 0 else "epoch",
+        eval_steps=max(1, a.max_steps // 2) if a.max_steps > 0 else None,
+        save_steps=max(1, a.max_steps // 2) if a.max_steps > 0 else None,
+        save_total_limit=2,
+        load_best_model_at_end=True,
+        metric_for_best_model="eval_loss",
+        greater_is_better=False,
+        logging_steps=10,
+        dataloader_num_workers=0,
+        dataloader_pin_memory=False,
+        report_to="none",
+        seed=a.seed,
+    )
+    trainer = Seq2SeqTrainer(
+        model=model,
+        args=args,
+        train_dataset=train_ds,
+        eval_dataset=eval_ds,
+        data_collator=DataCollatorForSeq2Seq(tok, model=model, label_pad_token_id=-100, pad_to_multiple_of=8),
+        processing_class=tok,
+        compute_loss_func=seq2seq_loss,
+        callbacks=[EarlyStoppingCallback(early_stopping_patience=a.patience)],
+    )
+    trainer.train()
+    eval_metrics = trainer.evaluate()
+    print(f"best eval loss: {eval_metrics['eval_loss']:.4f}")
+
+    final_dir = Path(a.output_dir) / "final"
+    trainer.save_model(str(final_dir))
+    tok.save_pretrained(str(final_dir))
+    (final_dir / "t5_rewrite_template.py").write_text((HERE / "t5_rewrite_template.py").read_text())
+
+    gen_metrics = "not run"
+    if not a.skip_generate_eval:
+        gen_metrics, samples = generation_eval(trainer.model, tok, eval_rows, a.max_source_len,
+                                               a.max_target_len, a.num_beams)
+        print("generation eval:", gen_metrics)
+        for s in samples[:3]:
+            print("-" * 80, f"\nTARGET: {s['target']}\nPRED:   {s['prediction']}")
+        (final_dir / "eval_samples.json").write_text(json.dumps(samples, indent=2, ensure_ascii=False))
+
+    summary = {"base_model": a.model, "instruction": instruction, "eval_loss": eval_metrics["eval_loss"],
+               "generation": gen_metrics, "n_train": len(train_rows), "n_eval": len(eval_rows),
+               "args": vars(a)}
+    (final_dir / "training_summary.json").write_text(json.dumps(summary, indent=2))
+    (final_dir / "README.md").write_text(MODEL_CARD.format(
+        base=a.model, repo=repo_id or "path/to/model", n_train=len(train_rows), n_eval=len(eval_rows),
+        instruction=instruction, epochs=a.epochs if a.max_steps <= 0 else f"{a.max_steps} steps",
+        lr=a.lr, eff_bs=a.batch_size * a.grad_accum, eval_loss=round(eval_metrics["eval_loss"], 4),
+        beams=a.num_beams, gen_metrics=gen_metrics, max_src=a.max_source_len, max_tgt=a.max_target_len))
+    print(f"saved to {final_dir}")
+
+    if repo_id:
+        api.create_repo(repo_id, private=not a.public, exist_ok=True)
+        api.upload_folder(repo_id=repo_id, folder_path=str(final_dir),
+                          commit_message=f"Fine-tune {a.model} (eval_loss {eval_metrics['eval_loss']:.4f})")
+        print(f"pushed: https://huggingface.co/{repo_id}")
+
+
+if __name__ == "__main__":
+    main()

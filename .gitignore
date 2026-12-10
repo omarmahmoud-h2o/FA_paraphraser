@@ -1,0 +1,12 @@
+# Training outputs and checkpoints (the best model is published as a GitHub release asset)
+outputs/
+
+# Data (published as a GitHub release asset, not in git history)
+*.csv
+*.jsonl
+*.zip
+
+__pycache__/
+*.pyc
+.DS_Store
+.venv/
