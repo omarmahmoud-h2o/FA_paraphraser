@@ -1,5 +1,6 @@
 # Training outputs and checkpoints (the best model is published as a GitHub release asset)
 outputs/
+outputs_v*/
 
 # Data (published as a GitHub release asset, not in git history)
 *.csv

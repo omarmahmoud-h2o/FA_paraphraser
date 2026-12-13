@@ -64,6 +64,9 @@ def parse_args():
     ap.add_argument("--instruction", choices=["none", "short", "full"],
                     help="override; must match training (read from training_summary.json)")
     ap.add_argument("--num-beams", type=int, default=4)
+    ap.add_argument("--no-repeat-ngram-size", type=int, default=0,
+                    help="block repeated n-grams (e.g. 6) if outputs loop on short inputs; 0 = off. "
+                         "Can occasionally drop a repeated marker, so it is off by default")
     ap.add_argument("--max-new-tokens", type=int, default=320)
     ap.add_argument("--max-source-len", type=int, default=512)
     ap.add_argument("--batch-size", type=int, default=8)
@@ -147,7 +150,8 @@ class Rewriter:
                            max_length=self.a.max_source_len)
             full_lens = [len(ids) for ids in self.tok(texts)["input_ids"]]
             out = self.model.generate(**enc.to(self.device), num_beams=self.a.num_beams,
-                                      max_new_tokens=self.a.max_new_tokens)
+                                      max_new_tokens=self.a.max_new_tokens,
+                                      no_repeat_ngram_size=self.a.no_repeat_ngram_size)
             decoded = self.tok.batch_decode(out, skip_special_tokens=True)
             for j, (i, text, n) in enumerate(zip(idx, decoded, full_lens)):
                 output, invented = self.postprocess(text, built[i][1])
