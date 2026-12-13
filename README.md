@@ -34,7 +34,8 @@ unzip fa-paraphraser-data-v2.zip      # optional, only needed to retrain
 | --- | --- | --- | --- |
 | [v2.0.0](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/v2.0.0) | 3,848 train / 202 held-out pairs, cleaned and more varied | 99% | Recommended |
 | [v0.1.0](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/v0.1.0) | 1,946 train / 102 held-out pairs | 79% | Memorised product facts; some misleading training samples |
-After unzipping, the model is in `outputs/t5-compliance-rewriter/final`, which is where `infer_t5.py` looks by default.
+After unzipping, the model is in `outputs/t5-compliance-rewriter/final`. Without `--model`, `infer_t5.py` uses the most
+recently trained `outputs/*/final`, with the input/output length limits that model was trained with.
 
 ## Inference
 
@@ -65,12 +66,23 @@ placeholders it invented that have no marker in the input.
 # rebuild the training pairs from the CSV (optional; t5_train_V2.jsonl is in the data zip)
 python t5_rewrite_template.py meregd_judges_paraphraser.csv t5_train_V2.jsonl --instruction short
 
-uv run train_t5.py --data t5_train_V2.jsonl --no-push   # train only
-uv run train_t5.py --hub-model-id my-rewriter      # train and push (private) to your HF account
+uv run train_t5.py --data t5_train_V2.jsonl --no-push   # flan-t5-base, train only
+uv run train_t5.py --data t5_train_V2.jsonl              # train and push (private) to your HF account
+
+# LongT5 (inputs up to 4,096 tokens, local attention)
+uv run train_t5.py --data t5_train_V2.jsonl --model google/long-t5-local-base \
+  --batch-size 4 --grad-accum 4 --gradient-checkpointing
 ```
-On a 24 GB Apple-silicon Mac, flan-t5-base trains in about 30 minutes. If you hit an MPS
-out-of-memory error, halve `--batch-size` and double `--grad-accum`, or add
-`--gradient-checkpointing`.
+- Each base model writes to `outputs/<base model>-compliance-rewriter/` and the Hugging Face repo
+  of the same name, so runs don't overwrite each other. Use `--output-dir` / `--hub-model-id` to override.
+- `--max-source-len` / `--max-target-len` default to the longest example in the data (rounded up
+  to 64), capped at 512 input tokens for T5/Flan-T5 and 4,096 for LongT5. Longer examples are
+  truncated with a warning.
+- On a 24 GB Apple-silicon Mac, flan-t5-base trains in about 30 minutes. LongT5 with the settings
+  above runs at about 4 examples per second (around 2 hours for 8 epochs) and uses about 7 GB.
+- GPU memory is capped at the recommended working set, so a run that doesn't fit stops with an MPS
+  out-of-memory error instead of swapping. If that happens, halve `--batch-size` and double
+  `--grad-accum`, or add `--gradient-checkpointing`.
 
 The v2 model was trained with: `google/flan-t5-base`, `short` instruction, learning rate 3e-4,
 batch 2 × gradient accumulation 8, 8 epochs, keeping the checkpoint with the lowest held-out loss
@@ -83,6 +95,12 @@ batch 2 × gradient accumulation 8, 8 epochs, keeping the checkpoint with the lo
   into the checkpoint's 28 spare embedding rows.
 - The Trainer assumes T5 already scales its loss for gradient accumulation, which it doesn't, so the
   gradients would be `grad_accum` times too large. The script supplies its own loss function.
+- LongT5 checkpoints compute their output through the shared embedding matrix, which needs the
+  decoder output scaled by 1/√d_model, but their config disables that scaling. The logits come out
+  about 28× too large (loss about 480 before training instead of about 18). The script turns the
+  scaling on and saves it with the model. Over 60 steps this gave a held-out loss of 5.3 instead of 15.2.
+- The LongT5 repos ship no tokenizer config, so the pad, end-of-sequence and unknown tokens aren't
+  registered. The script registers them so padding works and decoded text has no `<pad>`/`</s>`.
 
 ## Known limitations (v2)
 - Held-out results: output markers matched the target's in 99% of 202 examples, and 5% of outputs

@@ -12,7 +12,8 @@
 The model is a local folder (default: outputs/t5-compliance-rewriter/final) or a Hub repo
 id. Inputs are built with the same template and masking as training (build_input), and
 outputs are unmasked so ^CIT^ markers, <card> blocks, <PROD_DISCLAIMER> and newlines come
-back. The instruction size is read from the model's training_summary.json.
+back. The instruction size and the input/output length limits are read from the model's
+training_summary.json. Without --model, the most recently trained outputs/*/final is used.
 
 Single example:
     uv run infer_t5.py -r "You should open the Everyday account today, it's ideal for you. ^A1F3^"
@@ -43,13 +44,19 @@ import torch
 from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 
 HERE = Path(__file__).resolve().parent
-DEFAULT_MODEL = HERE / "outputs" / "t5-compliance-rewriter" / "final"
+
+
+def latest_model():
+    """Most recently trained outputs/*/final (by its training_summary.json), or None."""
+    found = sorted(HERE.glob("outputs/*/final/training_summary.json"), key=lambda p: p.stat().st_mtime)
+    return str(found[-1].parent) if found else None
+
 _PH = r"\[(?:CIT\d+|CARD\d+|DISC)\]"
 
 
 def parse_args():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", default=str(DEFAULT_MODEL), help="local folder or Hub repo id")
+    ap.add_argument("--model", help="local folder or Hub repo id (default: latest outputs/*/final)")
     src = ap.add_mutually_exclusive_group()
     src.add_argument("-r", "--response", help="one response to rewrite")
     src.add_argument("--response-file", help="text file holding one response")
@@ -67,8 +74,8 @@ def parse_args():
     ap.add_argument("--no-repeat-ngram-size", type=int, default=0,
                     help="block repeated n-grams (e.g. 6) if outputs loop on short inputs; 0 = off. "
                          "Can occasionally drop a repeated marker, so it is off by default")
-    ap.add_argument("--max-new-tokens", type=int, default=320)
-    ap.add_argument("--max-source-len", type=int, default=512)
+    ap.add_argument("--max-new-tokens", type=int, help="default: the model's training max target length")
+    ap.add_argument("--max-source-len", type=int, help="default: the model's training max input length")
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--show-input", action="store_true", help="print the masked model input too")
     return ap.parse_args()
@@ -97,12 +104,17 @@ def load_template(model):
 
 class Rewriter:
     def __init__(self, a):
-        if a.model == str(DEFAULT_MODEL) and not DEFAULT_MODEL.exists():
-            sys.exit(f"No model at {DEFAULT_MODEL}; train first or pass --model <folder or repo id>")
+        a.model = a.model or latest_model()
+        if not a.model:
+            sys.exit("No trained model under outputs/*/final; train first or pass --model <folder or repo id>")
         self.a = a
         self.tpl = load_template(a.model)
         summary = model_file(a.model, "training_summary.json")
-        trained = json.loads(summary.read_text()).get("instruction") if summary else None
+        info = json.loads(summary.read_text()) if summary else {}
+        trained = info.get("instruction")
+        targs = info.get("args", {})
+        a.max_source_len = a.max_source_len or targs.get("max_source_len") or 512
+        a.max_new_tokens = a.max_new_tokens or targs.get("max_target_len") or 320
         self.instruction = a.instruction or (trained if trained in self.tpl.INSTRUCTIONS else "short")
         if a.instruction and trained and a.instruction != trained:
             print(f"WARNING: model was trained with instruction '{trained}', using '{a.instruction}'")
@@ -112,7 +124,8 @@ class Rewriter:
         missing = [t for t in ("[NL]", "[CIT1]") if t not in self.tok.get_vocab()]
         if missing:
             sys.exit(f"Tokenizer lacks the placeholder tokens {missing}; is this the fine-tuned model?")
-        print(f"model: {a.model}  device: {self.device}  instruction: {self.instruction}", file=sys.stderr)
+        print(f"model: {a.model}  device: {self.device}  instruction: {self.instruction}  "
+              f"max input {a.max_source_len} / output {a.max_new_tokens} tokens", file=sys.stderr)
 
     def postprocess(self, text, mapping):
         """Unmask a model output. The tokenizer drops the space before a placeholder, so the

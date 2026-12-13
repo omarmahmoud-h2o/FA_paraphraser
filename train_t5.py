@@ -8,7 +8,7 @@
 #     "huggingface_hub>=1.0",
 # ]
 # ///
-"""Fine-tune (Flan-)T5 on t5_train.jsonl on an Apple-silicon Mac (MPS) and push to the Hub.
+"""Fine-tune T5-family models (Flan-T5, LongT5) on an Apple-silicon Mac (MPS) and push to the Hub.
 
 The JSONL comes from t5_rewrite_template.py ({"input_text", "target_text"} per line).
 The placeholder tokens from that template ([NL], [DISC], [CIT1..20], [CARD1..5]) are
@@ -16,10 +16,19 @@ added to the tokenizer here, and t5_rewrite_template.py is uploaded with the mod
 inference can use the same build_input()/unmask().
 
 Run (uv installs the dependencies on first run):
-    uv run train_t5.py                                   # flan-t5-base, push to <you>/t5-compliance-rewriter
+    uv run train_t5.py --data t5_train_V2.jsonl          # flan-t5-base -> <you>/flan-t5-base-compliance-rewriter
+    uv run train_t5.py --data t5_train_V2.jsonl --model google/long-t5-local-base
     uv run train_t5.py --model google/flan-t5-large --batch-size 2 --grad-accum 8 --gradient-checkpointing
     uv run train_t5.py --no-push                         # train only
     uv run train_t5.py --model google/flan-t5-small --max-steps 20 --no-push   # smoke test
+Outputs go to outputs/<base model>-compliance-rewriter/ and the Hub repo of the same name, so
+runs on different base models don't overwrite each other (override with --output-dir /
+--hub-model-id, e.g. --hub-model-id t5-compliance-rewriter to update the earlier repo).
+
+Sequence lengths: by default --max-source-len/--max-target-len fit the longest example in the
+data (rounded up to a multiple of 64), capped at the model's context: 512 for T5/Flan-T5 and
+4096 for LongT5 (local attention). Longer examples are truncated with a warning. For inputs of
+several thousand tokens use --batch-size 1 --grad-accum 16 --gradient-checkpointing.
 Log in once beforehand with:  uv run --with huggingface_hub hf auth login
 If it hits an MPS out-of-memory error: halve --batch-size and double --grad-accum, or add
 --gradient-checkpointing. Close other memory-heavy apps; GPU memory is shared system RAM.
@@ -63,10 +72,12 @@ def parse_args():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data", default=str(HERE / "t5_train.jsonl"))
     ap.add_argument("--model", default="google/flan-t5-base",
-                    help="base checkpoint: flan-t5-small/base/large, t5-base, ...")
-    ap.add_argument("--output-dir", default=str(HERE / "outputs" / "t5-compliance-rewriter"))
-    ap.add_argument("--hub-model-id", default="t5-compliance-rewriter",
-                    help="repo name, or 'user/name'; a bare name goes under your account")
+                    help="base checkpoint: google/flan-t5-small/base/large, google/long-t5-local-base, "
+                         "google/long-t5-tglobal-base, ...")
+    ap.add_argument("--output-dir", help="default: outputs/<base model>-compliance-rewriter")
+    ap.add_argument("--hub-model-id",
+                    help="repo name, or 'user/name'; a bare name goes under your account. "
+                         "Default: <base model>-compliance-rewriter")
     ap.add_argument("--public", action="store_true", help="make the Hub repo public (default private)")
     ap.add_argument("--no-push", action="store_true")
     ap.add_argument("--epochs", type=float, default=8)
@@ -76,8 +87,8 @@ def parse_args():
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--warmup-ratio", type=float, default=0.05)
     ap.add_argument("--weight-decay", type=float, default=0.01)
-    ap.add_argument("--max-source-len", type=int, default=512)
-    ap.add_argument("--max-target-len", type=int, default=320)
+    ap.add_argument("--max-source-len", type=int, help="default: fit the data, capped at the model's context")
+    ap.add_argument("--max-target-len", type=int, help="default: fit the data, capped at 1024")
     ap.add_argument("--eval-ratio", type=float, default=0.05)
     ap.add_argument("--patience", type=int, default=3, help="early-stopping patience in evals")
     ap.add_argument("--gradient-checkpointing", action="store_true", help="less memory, slower")
@@ -85,6 +96,37 @@ def parse_args():
     ap.add_argument("--skip-generate-eval", action="store_true")
     ap.add_argument("--seed", type=int, default=13)
     return ap.parse_args()
+
+
+def model_context(config):
+    """Input length the base model was pretrained for."""
+    if config.model_type == "longt5":
+        return 16384 if getattr(config, "encoder_attention_type", "") == "transient-global" else 4096
+    return 512
+
+
+def fit_length(lengths, requested, cap, name):
+    """--max-*-len if given, else the longest example rounded up to 64, capped at `cap`."""
+    if requested:
+        return requested
+    need = -(-max(lengths) // 64) * 64
+    if need > cap:
+        n = sum(l > cap for l in lengths)
+        print(f"WARNING: {n} examples are longer than the {cap}-token {name} limit and will be truncated")
+    return min(need, cap)
+
+
+def fix_decoder_scaling(model):
+    """LongT5 checkpoints compute logits through the shared embedding (lm_head == shared), which
+    needs decoder outputs scaled by d_model**-0.5. Their config says tie_word_embeddings=false,
+    and transformers v5 turns that into scale_decoder_outputs=False while still tying lm_head,
+    so the logits come out ~28x too large (loss ~480 instead of ~18 before training). A tied
+    head always needs the scaling; the fixed config is saved with the model."""
+    cfg = model.config
+    tied = model.get_output_embeddings().weight is model.get_input_embeddings().weight
+    if tied and getattr(cfg, "scale_decoder_outputs", True) is False:
+        cfg.scale_decoder_outputs = True
+        print("note: lm_head is tied to the input embeddings; enabled decoder output scaling")
 
 
 def load_split(path, eval_ratio, seed):
@@ -201,6 +243,9 @@ print(tpl.unmask(tok.decode(out[0], skip_special_tokens=True), mapping))
 def main():
     a = parse_args()
     set_seed(a.seed)
+    run_name = f"{a.model.rstrip('/').split('/')[-1]}-compliance-rewriter"
+    a.output_dir = a.output_dir or str(HERE / "outputs" / run_name)
+    a.hub_model_id = a.hub_model_id or run_name
     device = "mps" if torch.backends.mps.is_available() else "cpu"
     print(f"device: {device}  torch {torch.__version__}")
 
@@ -220,8 +265,15 @@ def main():
     print(f"{len(train_rows)} train / {len(eval_rows)} eval pairs, instruction size: {instruction}")
 
     tok = AutoTokenizer.from_pretrained(a.model)
+    # Some checkpoints (e.g. google/long-t5-*) ship only tokenizer.json with no special tokens
+    # registered: padding fails and decoding leaves "<pad>"/"</s>" in the text. The tokens are
+    # in the T5 vocab (ids 0, 1, 2), so register them; they are saved with the tokenizer.
+    for attr, token in (("pad_token", "<pad>"), ("eos_token", "</s>"), ("unk_token", "<unk>")):
+        if getattr(tok, attr) is None and tok.convert_tokens_to_ids(token) is not None:
+            setattr(tok, attr, token)
     added = tok.add_tokens(tpl.ADDITIONAL_TOKENS)
     model = AutoModelForSeq2SeqLM.from_pretrained(a.model, dtype=torch.float32)  # fp16 is unstable for T5
+    fix_decoder_scaling(model)
     # T5 checkpoints have 32128 embedding rows for a 32100-token vocab, so the placeholders
     # take spare rows and no resize is needed. Resize only when they don't fit: in
     # transformers v5, resize_token_embeddings ties Flan-T5's untied lm_head to the input
@@ -234,6 +286,14 @@ def main():
             sys.exit("resize_token_embeddings changed weight tying; this base model needs a manual resize")
     print(f"added {added} placeholder tokens, vocab {len(tok)}, embedding rows "
           f"{model.get_input_embeddings().num_embeddings}")
+
+    all_rows = train_rows + eval_rows
+    a.max_source_len = fit_length([len(tok(r["input_text"])["input_ids"]) for r in all_rows],
+                                  a.max_source_len, model_context(model.config), "input")
+    a.max_target_len = fit_length([len(tok(text_target=r["target_text"])["input_ids"]) for r in all_rows],
+                                  a.max_target_len, 1024, "target")
+    print(f"model: {model.config.model_type}, max input {a.max_source_len} tokens, "
+          f"max target {a.max_target_len} tokens, output dir {a.output_dir}")
 
     train_ds = Seq2SeqData(train_rows, tok, a.max_source_len, a.max_target_len)
     eval_ds = Seq2SeqData(eval_rows, tok, a.max_source_len, a.max_target_len)
@@ -254,7 +314,7 @@ def main():
         gradient_accumulation_steps=a.grad_accum,
         activation_checkpointing=a.gradient_checkpointing,
         train_sampling_strategy="group_by_length",  # batches of similar length: much less padding
-        torch_empty_cache_steps=50,  # release the MPS allocator cache periodically
+        torch_empty_cache_steps=10,  # release the MPS allocator cache often; batch shapes vary
         eval_strategy="steps" if a.max_steps > 0 else "epoch",
         save_strategy="steps" if a.max_steps > 0 else "epoch",
         eval_steps=max(1, a.max_steps // 2) if a.max_steps > 0 else None,
@@ -274,7 +334,7 @@ def main():
         args=args,
         train_dataset=train_ds,
         eval_dataset=eval_ds,
-        data_collator=DataCollatorForSeq2Seq(tok, model=model, label_pad_token_id=-100, pad_to_multiple_of=8),
+        data_collator=DataCollatorForSeq2Seq(tok, model=model, label_pad_token_id=-100, pad_to_multiple_of=64),  # few distinct shapes: less MPS fragmentation
         processing_class=tok,
         compute_loss_func=seq2seq_loss,
         callbacks=[EarlyStoppingCallback(early_stopping_patience=a.patience)],
