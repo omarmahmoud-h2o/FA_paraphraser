@@ -33,7 +33,9 @@ unzip fa-paraphraser-data-v2.zip      # optional, only needed to retrain
 | Release | Data | Held-out marker match | Notes |
 | --- | --- | --- | --- |
 | [v2.0.0](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/v2.0.0) | 3,848 train / 202 held-out pairs, cleaned and more varied | 99% | Recommended |
+| [longt5-v1.0.0](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/longt5-v1.0.0) | Same as v2.0.0, `google/long-t5-local-base`, 10 epochs | 38% | Experimental prerelease: loops, invents facts, drops markers |
 | [v0.1.0](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/v0.1.0) | 1,946 train / 102 held-out pairs | 79% | Memorised product facts; some misleading training samples |
+
 After unzipping, the model is in `outputs/t5-compliance-rewriter/final`. Without `--model`, `infer_t5.py` uses the most
 recently trained `outputs/*/final`, with the input/output length limits that model was trained with.
 
@@ -71,7 +73,7 @@ uv run train_t5.py --data t5_train_V2.jsonl              # train and push (priva
 
 # LongT5 (inputs up to 4,096 tokens, local attention)
 uv run train_t5.py --data t5_train_V2.jsonl --model google/long-t5-local-base \
-  --batch-size 4 --grad-accum 4 --gradient-checkpointing
+  --epochs 10 --batch-size 4 --grad-accum 4 --gradient-checkpointing
 ```
 - Each base model writes to `outputs/<base model>-compliance-rewriter/` and the Hugging Face repo
   of the same name, so runs don't overwrite each other. Use `--output-dir` / `--hub-model-id` to override.
