@@ -10,6 +10,7 @@ general or personal financial advice (RG 244 / RG 255), while keeping citation m
 | `train_t5.py` | Fine-tunes on Apple-silicon (MPS), an NVIDIA GPU or CPU and optionally pushes to the Hugging Face Hub |
 | `infer_t5.py` | Rewrites a single response, an interactive session, or a whole CSV |
 | `colab_train.ipynb` | Runs `train_t5.py` on a Colab GPU (T4, L4, A100) |
+| `benchmark_infer.py` | Times inference on CPU vs GPU (greedy and beam search, normal and long inputs) |
 
 All scripts are [uv](https://docs.astral.sh/uv/) scripts: `uv run <script>` installs the dependencies on first run.
 
