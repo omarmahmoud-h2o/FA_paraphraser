@@ -74,7 +74,7 @@ uv run train_t5.py --data t5_train_V2.jsonl              # train and push (priva
 
 # LongT5 (inputs up to 4,096 tokens, local attention)
 uv run train_t5.py --data t5_train_V2.jsonl --model google/long-t5-local-base \
-  --epochs 10 --batch-size 4 --grad-accum 4 --gradient-checkpointing
+  --epochs 5 --batch-size 2 --grad-accum 8
 ```
 - Each base model writes to `outputs/<base model>-compliance-rewriter/` and the Hugging Face repo
   of the same name, so runs don't overwrite each other. Use `--output-dir` / `--hub-model-id` to override.
@@ -82,10 +82,13 @@ uv run train_t5.py --data t5_train_V2.jsonl --model google/long-t5-local-base \
   to 64), capped at 512 input tokens for T5/Flan-T5 and 4,096 for LongT5. Longer examples are
   truncated with a warning.
 - On a 24 GB Apple-silicon Mac, flan-t5-base trains in about 30 minutes. LongT5 with the settings
-  above runs at about 4 examples per second (around 2 hours for 8 epochs) and uses about 7 GB.
+  above ran at about 5 examples per second in a benchmark (roughly 1 hour for 5 epochs), with the
+  longest batches using about 7 GB.
 - GPU memory is capped at the recommended working set, so a run that doesn't fit stops with an MPS
-  out-of-memory error instead of swapping. If that happens, halve `--batch-size` and double
-  `--grad-accum`, or add `--gradient-checkpointing`.
+  out-of-memory error instead of swapping. If that happens, halve `--batch-size` and double `--grad-accum`.
+- Don't use `--gradient-checkpointing` on a Mac: on MPS the recomputed forward pass draws different
+  dropout masks, so the gradients are about 65% off (they're exact on CPU). The script refuses it there.
+  This is why the Mac LongT5 runs (longt5-v1.0.0) trained so poorly. On CUDA it works correctly.
 
 ### Training on Colab (or another NVIDIA GPU)
 Open [`colab_train.ipynb`](https://colab.research.google.com/github/omarmahmoud-h2o/FA_paraphraser/blob/main/colab_train.ipynb)

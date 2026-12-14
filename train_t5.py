@@ -19,7 +19,7 @@ inference can use the same build_input()/unmask().
 Run (uv installs the dependencies on first run):
     uv run train_t5.py --data t5_train_V2.jsonl          # flan-t5-base -> <you>/flan-t5-base-compliance-rewriter
     uv run train_t5.py --data t5_train_V2.jsonl --model google/long-t5-local-base
-    uv run train_t5.py --model google/flan-t5-large --batch-size 2 --grad-accum 8 --gradient-checkpointing
+    uv run train_t5.py --data t5_train_V2.jsonl --model google/long-t5-local-base --batch-size 2 --grad-accum 8
     uv run train_t5.py --no-push                         # train only
     uv run train_t5.py --model google/flan-t5-small --max-steps 20 --no-push   # smoke test
 Outputs go to outputs/<base model>-compliance-rewriter/ and the Hub repo of the same name, so
@@ -29,11 +29,11 @@ runs on different base models don't overwrite each other (override with --output
 Sequence lengths: by default --max-source-len/--max-target-len fit the longest example in the
 data (rounded up to a multiple of 64), capped at the model's context: 512 for T5/Flan-T5 and
 4096 for LongT5 (local attention). Longer examples are truncated with a warning. For inputs of
-several thousand tokens use --batch-size 1 --grad-accum 16 --gradient-checkpointing.
+several thousand tokens use --batch-size 1 --grad-accum 16 (plus --gradient-checkpointing on CUDA).
 Log in once beforehand with:  uv run --with huggingface_hub hf auth login
 (on Colab, store the token as the HF_TOKEN secret instead).
-If it hits an out-of-memory error: halve --batch-size and double --grad-accum, or add
---gradient-checkpointing. On a Mac, close other memory-heavy apps; GPU memory is shared system RAM.
+If it hits an out-of-memory error: halve --batch-size and double --grad-accum. On CUDA/CPU you
+can also add --gradient-checkpointing; on MPS it gives wrong gradients and is refused. On a Mac, close other memory-heavy apps; GPU memory is shared system RAM.
 
 Precision (--precision auto): bf16 on GPUs that support it (A100, L4, ...); fp16 on older NVIDIA
 GPUs such as the T4 for Flan-T5/T5, with the feed-forward output layers kept in fp32 (plain fp16
@@ -140,17 +140,23 @@ def fix_decoder_scaling(model):
         print("note: lm_head is tied to the input embeddings; enabled decoder output scaling")
 
 
+def native_bf16(device):
+    """bf16 in hardware: NVIDIA Ampere (compute capability 8.x) or newer. torch.cuda.is_bf16_supported()
+    also returns True on a T4 (7.5), where bf16 is only emulated and slow."""
+    return device == "cuda" and torch.cuda.get_device_capability()[0] >= 8
+
+
 def pick_precision(requested, device, config):
     if requested != "auto":
-        if requested == "bf16" and device == "cuda" and not torch.cuda.is_bf16_supported():
-            sys.exit("this GPU has no bf16 support; use --precision fp16 (T5/Flan-T5) or fp32")
+        if requested == "bf16" and device == "cuda" and not native_bf16(device):
+            sys.exit("this GPU has no native bf16 (needs Ampere or newer); use --precision fp16 (T5/Flan-T5) or fp32")
         if requested == "fp16" and config.model_type == "longt5":
             sys.exit("LongT5 overflows in fp16 (its attention mask uses -1e10, which becomes -inf "
                      "and turns padded rows into NaN); use --precision fp32 or bf16")
         return requested
     if device != "cuda":
         return "fp32"
-    if torch.cuda.is_bf16_supported():
+    if native_bf16(device):
         return "bf16"
     return "fp32" if config.model_type == "longt5" else "fp16"
 
@@ -302,8 +308,15 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
     gpu = f" ({torch.cuda.get_device_name(0)})" if device == "cuda" else ""
     print(f"device: {device}{gpu}  torch {torch.__version__}")
+    if device == "mps" and a.gradient_checkpointing:
+        # Measured with torch 2.15: on MPS the recomputed forward pass draws different dropout
+        # masks, so gradients are ~65% off (exact on CPU). The LongT5 runs with it trained far
+        # worse (held-out loss 1.89 after 10 epochs vs 0.43 after 5 on CUDA).
+        sys.exit("--gradient-checkpointing gives wrong gradients on MPS (dropout masks differ in the "
+                 "recomputed pass). Use a smaller batch instead, e.g. --batch-size 2 --grad-accum 8.")
 
-    # Resolve the Hub repo before training so a login problem fails fast.
+    # Create the Hub repo before training, so a missing login or a token without write
+    # access fails now rather than after hours of training.
     repo_id = None
     if not a.no_push:
         api = HfApi()
@@ -313,6 +326,11 @@ def main():
             sys.exit(f"Not logged in to Hugging Face ({e}). Run: uv run --with huggingface_hub hf auth login "
                      f"(or set the HF_TOKEN environment variable / Colab secret)")
         repo_id = a.hub_model_id if "/" in a.hub_model_id else f"{user}/{a.hub_model_id}"
+        try:
+            api.create_repo(repo_id, private=not a.public, exist_ok=True)
+        except Exception as e:
+            sys.exit(f"Cannot create or access https://huggingface.co/{repo_id} with this token: {e}\n"
+                     f"Use a token with write access (huggingface.co/settings/tokens), or pass --no-push.")
         print(f"will push to https://huggingface.co/{repo_id} ({'public' if a.public else 'private'})")
 
     train_rows, eval_rows = load_split(a.data, a.eval_ratio, a.seed)
@@ -436,9 +454,12 @@ def main():
     print(f"saved to {final_dir}")
 
     if repo_id:
-        api.create_repo(repo_id, private=not a.public, exist_ok=True)
-        api.upload_folder(repo_id=repo_id, folder_path=str(final_dir),
-                          commit_message=f"Fine-tune {a.model} (eval_loss {eval_metrics['eval_loss']:.4f})")
+        try:
+            api.upload_folder(repo_id=repo_id, folder_path=str(final_dir),
+                              commit_message=f"Fine-tune {a.model} (eval_loss {eval_metrics['eval_loss']:.4f})")
+        except Exception as e:
+            sys.exit(f"Upload failed ({e}). The model is saved in {final_dir}; upload it later with:\n"
+                     f"  hf upload {repo_id} {final_dir} . --private")
         print(f"pushed: https://huggingface.co/{repo_id}")
 
 
