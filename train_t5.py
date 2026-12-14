@@ -8,7 +8,8 @@
 #     "huggingface_hub>=1.0",
 # ]
 # ///
-"""Fine-tune T5-family models (Flan-T5, LongT5) on an Apple-silicon Mac (MPS) and push to the Hub.
+"""Fine-tune T5-family models (Flan-T5, LongT5) on an Apple-silicon Mac (MPS), an NVIDIA GPU
+(e.g. Colab T4, see colab_train.ipynb) or CPU, and push to the Hub.
 
 The JSONL comes from t5_rewrite_template.py ({"input_text", "target_text"} per line).
 The placeholder tokens from that template ([NL], [DISC], [CIT1..20], [CARD1..5]) are
@@ -30,15 +31,22 @@ data (rounded up to a multiple of 64), capped at the model's context: 512 for T5
 4096 for LongT5 (local attention). Longer examples are truncated with a warning. For inputs of
 several thousand tokens use --batch-size 1 --grad-accum 16 --gradient-checkpointing.
 Log in once beforehand with:  uv run --with huggingface_hub hf auth login
-If it hits an MPS out-of-memory error: halve --batch-size and double --grad-accum, or add
---gradient-checkpointing. Close other memory-heavy apps; GPU memory is shared system RAM.
+(on Colab, store the token as the HF_TOKEN secret instead).
+If it hits an out-of-memory error: halve --batch-size and double --grad-accum, or add
+--gradient-checkpointing. On a Mac, close other memory-heavy apps; GPU memory is shared system RAM.
+
+Precision (--precision auto): bf16 on GPUs that support it (A100, L4, ...); fp16 on older NVIDIA
+GPUs such as the T4 for Flan-T5/T5, with the feed-forward output layers kept in fp32 (plain fp16
+overflows); fp32 for LongT5 on those GPUs (its attention mask overflows in fp16); fp32 on MPS/CPU.
 """
 import argparse
 import json
+import math
 import os
 import random
 import re
 import sys
+import types
 from pathlib import Path
 
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")  # CPU fallback for any op MPS lacks
@@ -58,6 +66,7 @@ from transformers import (
     EarlyStoppingCallback,
     Seq2SeqTrainer,
     Seq2SeqTrainingArguments,
+    TrainerCallback,
     set_seed,
 )
 
@@ -92,6 +101,8 @@ def parse_args():
     ap.add_argument("--eval-ratio", type=float, default=0.05)
     ap.add_argument("--patience", type=int, default=3, help="early-stopping patience in evals")
     ap.add_argument("--gradient-checkpointing", action="store_true", help="less memory, slower")
+    ap.add_argument("--precision", choices=["auto", "fp32", "fp16", "bf16"], default="auto",
+                    help="auto: bf16 if the GPU supports it, else fp16 on CUDA for T5/Flan-T5, else fp32")
     ap.add_argument("--num-beams", type=int, default=4, help="beam size for the final evaluation")
     ap.add_argument("--skip-generate-eval", action="store_true")
     ap.add_argument("--seed", type=int, default=13)
@@ -127,6 +138,48 @@ def fix_decoder_scaling(model):
     if tied and getattr(cfg, "scale_decoder_outputs", True) is False:
         cfg.scale_decoder_outputs = True
         print("note: lm_head is tied to the input embeddings; enabled decoder output scaling")
+
+
+def pick_precision(requested, device, config):
+    if requested != "auto":
+        if requested == "bf16" and device == "cuda" and not torch.cuda.is_bf16_supported():
+            sys.exit("this GPU has no bf16 support; use --precision fp16 (T5/Flan-T5) or fp32")
+        if requested == "fp16" and config.model_type == "longt5":
+            sys.exit("LongT5 overflows in fp16 (its attention mask uses -1e10, which becomes -inf "
+                     "and turns padded rows into NaN); use --precision fp32 or bf16")
+        return requested
+    if device != "cuda":
+        return "fp32"
+    if torch.cuda.is_bf16_supported():
+        return "bf16"
+    return "fp32" if config.model_type == "longt5" else "fp16"
+
+
+def keep_ffn_output_fp32(model):
+    """Run every feed-forward output projection (DenseReluDense.wo) in fp32 under fp16 autocast.
+    Flan-T5 was pretrained in bf16 and its FFN outputs reach ~4e5, far beyond fp16's 65504, so
+    plain fp16 gives NaN on every batch; with these layers in fp32 the rest can stay in fp16.
+    The residual stream stays fp32 under autocast (T5LayerNorm returns fp32 for fp32 weights)."""
+    def fp32_forward(self, x):
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            return torch.nn.functional.linear(x.float(), self.weight, self.bias)
+    n = 0
+    for name, module in model.named_modules():
+        if name.endswith("DenseReluDense.wo"):
+            module.forward = types.MethodType(fp32_forward, module)
+            n += 1
+    return n
+
+
+class StopOnNonFiniteLoss(TrainerCallback):
+    """Stop instead of training on through NaN/inf losses (mixed precision gone wrong)."""
+    def on_log(self, args, state, control, logs=None, **kwargs):
+        loss = (logs or {}).get("loss")
+        if loss is not None and not math.isfinite(loss):
+            print(f"\nERROR: training loss is {loss} at step {state.global_step}; "
+                  f"rerun with --precision fp32", flush=True)
+            control.should_training_stop = True
+            state.stopped_non_finite = True
 
 
 def load_split(path, eval_ratio, seed):
@@ -246,8 +299,9 @@ def main():
     run_name = f"{a.model.rstrip('/').split('/')[-1]}-compliance-rewriter"
     a.output_dir = a.output_dir or str(HERE / "outputs" / run_name)
     a.hub_model_id = a.hub_model_id or run_name
-    device = "mps" if torch.backends.mps.is_available() else "cpu"
-    print(f"device: {device}  torch {torch.__version__}")
+    device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
+    gpu = f" ({torch.cuda.get_device_name(0)})" if device == "cuda" else ""
+    print(f"device: {device}{gpu}  torch {torch.__version__}")
 
     # Resolve the Hub repo before training so a login problem fails fast.
     repo_id = None
@@ -256,7 +310,8 @@ def main():
         try:
             user = api.whoami()["name"]
         except Exception as e:
-            sys.exit(f"Not logged in to Hugging Face ({e}). Run: uv run --with huggingface_hub hf auth login")
+            sys.exit(f"Not logged in to Hugging Face ({e}). Run: uv run --with huggingface_hub hf auth login "
+                     f"(or set the HF_TOKEN environment variable / Colab secret)")
         repo_id = a.hub_model_id if "/" in a.hub_model_id else f"{user}/{a.hub_model_id}"
         print(f"will push to https://huggingface.co/{repo_id} ({'public' if a.public else 'private'})")
 
@@ -272,8 +327,14 @@ def main():
         if getattr(tok, attr) is None and tok.convert_tokens_to_ids(token) is not None:
             setattr(tok, attr, token)
     added = tok.add_tokens(tpl.ADDITIONAL_TOKENS)
-    model = AutoModelForSeq2SeqLM.from_pretrained(a.model, dtype=torch.float32)  # fp16 is unstable for T5
+    # Weights stay fp32; --precision fp16/bf16 only runs the forward/backward in mixed precision.
+    model = AutoModelForSeq2SeqLM.from_pretrained(a.model, dtype=torch.float32)
     fix_decoder_scaling(model)
+    a.precision = pick_precision(a.precision, device, model.config)
+    note = ""
+    if a.precision == "fp16":
+        note = f", {keep_ffn_output_fp32(model)} feed-forward output layers kept in fp32"
+    print(f"precision: {a.precision}{note}")
     # T5 checkpoints have 32128 embedding rows for a 32100-token vocab, so the placeholders
     # take spare rows and no resize is needed. Resize only when they don't fit: in
     # transformers v5, resize_token_embeddings ties Flan-T5's untied lm_head to the input
@@ -314,7 +375,11 @@ def main():
         gradient_accumulation_steps=a.grad_accum,
         activation_checkpointing=a.gradient_checkpointing,
         train_sampling_strategy="group_by_length",  # batches of similar length: much less padding
-        torch_empty_cache_steps=10,  # release the MPS allocator cache often; batch shapes vary
+        # release the MPS allocator cache often (batch shapes vary); CUDA's allocator copes on its own
+        torch_empty_cache_steps=10 if device == "mps" else None,
+        fp16=a.precision == "fp16",
+        bf16=a.precision == "bf16",
+        logging_nan_inf_filter=False,  # show NaN/inf losses instead of hiding them
         eval_strategy="steps" if a.max_steps > 0 else "epoch",
         save_strategy="steps" if a.max_steps > 0 else "epoch",
         eval_steps=max(1, a.max_steps // 2) if a.max_steps > 0 else None,
@@ -324,8 +389,8 @@ def main():
         metric_for_best_model="eval_loss",
         greater_is_better=False,
         logging_steps=10,
-        dataloader_num_workers=0,
-        dataloader_pin_memory=False,
+        dataloader_num_workers=2 if device == "cuda" else 0,
+        dataloader_pin_memory=device == "cuda",
         report_to="none",
         seed=a.seed,
     )
@@ -337,9 +402,11 @@ def main():
         data_collator=DataCollatorForSeq2Seq(tok, model=model, label_pad_token_id=-100, pad_to_multiple_of=64),  # few distinct shapes: less MPS fragmentation
         processing_class=tok,
         compute_loss_func=seq2seq_loss,
-        callbacks=[EarlyStoppingCallback(early_stopping_patience=a.patience)],
+        callbacks=[EarlyStoppingCallback(early_stopping_patience=a.patience), StopOnNonFiniteLoss()],
     )
     trainer.train()
+    if getattr(trainer.state, "stopped_non_finite", False):
+        sys.exit("stopped: non-finite training loss; nothing was saved or pushed. Rerun with --precision fp32")
     eval_metrics = trainer.evaluate()
     print(f"best eval loss: {eval_metrics['eval_loss']:.4f}")
 

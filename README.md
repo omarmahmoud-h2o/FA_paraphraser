@@ -7,8 +7,9 @@ general or personal financial advice (RG 244 / RG 255), while keeping citation m
 | File | Purpose |
 | --- | --- |
 | `t5_rewrite_template.py` | Builds the T5 input/target template and masks markers as placeholder tokens; turns the CSV into `t5_train.jsonl` |
-| `train_t5.py` | Fine-tunes on Apple-silicon (MPS) or CPU and optionally pushes to the Hugging Face Hub |
+| `train_t5.py` | Fine-tunes on Apple-silicon (MPS), an NVIDIA GPU or CPU and optionally pushes to the Hugging Face Hub |
 | `infer_t5.py` | Rewrites a single response, an interactive session, or a whole CSV |
+| `colab_train.ipynb` | Runs `train_t5.py` on a Colab GPU (T4, L4, A100) |
 
 All scripts are [uv](https://docs.astral.sh/uv/) scripts: `uv run <script>` installs the dependencies on first run.
 
@@ -85,6 +86,18 @@ uv run train_t5.py --data t5_train_V2.jsonl --model google/long-t5-local-base \
 - GPU memory is capped at the recommended working set, so a run that doesn't fit stops with an MPS
   out-of-memory error instead of swapping. If that happens, halve `--batch-size` and double
   `--grad-accum`, or add `--gradient-checkpointing`.
+
+### Training on Colab (or another NVIDIA GPU)
+Open [`colab_train.ipynb`](https://colab.research.google.com/github/omarmahmoud-h2o/FA_paraphraser/blob/main/colab_train.ipynb)
+in Colab, pick a GPU runtime and run the cells. It clones the repo, downloads the v2 data, logs in with
+an `HF_TOKEN` secret and runs `train_t5.py`. On any CUDA machine, `train_t5.py` picks the precision itself (`--precision auto`):
+- **GPUs with bf16 support (L4, A100):** bf16.
+- **T4:** fp16 for Flan-T5, with the feed-forward output layers (`DenseReluDense.wo`) kept in fp32.
+  Flan-T5's activations reach about 4×10⁵, beyond fp16's 65,504, so plain fp16 gives a NaN loss on every batch.
+- **LongT5 on a T4:** fp32, because its attention mask (`-1e10`) becomes `-inf` in fp16 and turns padded rows into NaN.
+  On a T4, LongT5 in fp32 is not much faster than on an Apple-silicon Mac.
+
+The run stops with an error if the training loss becomes NaN or infinite.
 
 The v2 model was trained with: `google/flan-t5-base`, `short` instruction, learning rate 3e-4,
 batch 2 × gradient accumulation 8, 8 epochs, keeping the checkpoint with the lowest held-out loss

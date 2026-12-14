@@ -118,7 +118,8 @@ class Rewriter:
         self.instruction = a.instruction or (trained if trained in self.tpl.INSTRUCTIONS else "short")
         if a.instruction and trained and a.instruction != trained:
             print(f"WARNING: model was trained with instruction '{trained}', using '{a.instruction}'")
-        self.device = "mps" if torch.backends.mps.is_available() else "cpu"
+        self.device = ("cuda" if torch.cuda.is_available() else
+                       "mps" if torch.backends.mps.is_available() else "cpu")
         self.tok = AutoTokenizer.from_pretrained(a.model)
         self.model = AutoModelForSeq2SeqLM.from_pretrained(a.model, dtype=torch.float32).to(self.device).eval()
         missing = [t for t in ("[NL]", "[CIT1]") if t not in self.tok.get_vocab()]
