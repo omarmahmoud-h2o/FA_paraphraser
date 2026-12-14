@@ -335,7 +335,11 @@ def main():
 
     train_rows, eval_rows = load_split(a.data, a.eval_ratio, a.seed)
     instruction = detect_instruction(train_rows + eval_rows)
-    print(f"{len(train_rows)} train / {len(eval_rows)} eval pairs, instruction size: {instruction}")
+    # Share of inputs with a question: infer_t5.py only passes questions to models trained with them.
+    question_rate = sum(" question: " in r["input_text"].split(" response: ", 1)[0]
+                        for r in train_rows) / max(1, len(train_rows))
+    print(f"{len(train_rows)} train / {len(eval_rows)} eval pairs, instruction size: {instruction}, "
+          f"inputs with a question: {question_rate:.0%}")
 
     tok = AutoTokenizer.from_pretrained(a.model)
     # Some checkpoints (e.g. google/long-t5-*) ship only tokenizer.json with no special tokens
@@ -444,6 +448,7 @@ def main():
 
     summary = {"base_model": a.model, "instruction": instruction, "eval_loss": eval_metrics["eval_loss"],
                "generation": gen_metrics, "n_train": len(train_rows), "n_eval": len(eval_rows),
+               "question_rate": round(question_rate, 4),
                "args": vars(a)}
     (final_dir / "training_summary.json").write_text(json.dumps(summary, indent=2))
     (final_dir / "README.md").write_text(MODEL_CARD.format(

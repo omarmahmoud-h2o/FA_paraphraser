@@ -45,25 +45,52 @@ recently trained `outputs/*/final`, with the input/output length limits that mod
 ## Inference
 
 ```bash
-# one response (optionally with the user's question)
+# one response (-q is ignored unless the model was trained with questions; the v1/v2 data has none)
 uv run infer_t5.py -r "You should open the Everyday Saver today, it's ideal for you. ^A1F3^"
 uv run infer_t5.py -r "..." -q "Which account suits me?"
 
 # interactive: paste a response, finish with an empty line (optional first line "Q: <question>")
 uv run infer_t5.py
 
-# a CSV: adds model_rewrite, marker_issues and input_truncated columns
-uv run infer_t5.py --csv my_responses.csv --out predictions.csv [--response-col response] [--no-question]
+# a CSV: adds model_rewrite, marker_issues, input_truncated, loop_trimmed, prompt_echo,
+# hit_length_limit, chunks and needs_review columns
+uv run infer_t5.py --csv my_responses.csv --out predictions.csv [--response-col response]
 
 # a model somewhere else
 uv run infer_t5.py --model path/to/model -r "..."
-
-# if an output loops (repeats a line until the length limit), block repeated 6-word phrases
-uv run infer_t5.py --no-repeat-ngram-size 6 -r "..."
 ```
 `infer_t5.py` builds inputs with the same template and instruction size as training, restores
-markers and newlines, and flags or removes marker problems: markers the model dropped, and
-placeholders it invented that have no marker in the input.
+markers and newlines, and removes placeholders the model invented. Defaults:
+
+- **Greedy decoding** (`--num-beams 1`): about 6x faster on CPU than 4 beams, with the same
+  held-out marker match for the v2 Flan-T5 model.
+- **Questions are ignored** unless the model was trained with them (`question_rate` in
+  `training_summary.json`). The v1 and v2 training data has none, and passing one made the model
+  echo the prompt in 4 of 40 test responses. `--use-question` overrides.
+- **Long responses are rewritten in chunks.** When the input is longer than the model's training
+  max input length, the response is split at paragraph breaks (then line breaks, then sentences;
+  `<card>` blocks are never split) into chunks of up to `--chunk-tokens 200` response tokens. Each
+  chunk is masked on its own, so its markers are numbered from `[CIT1]` as in training. The
+  chunks are rewritten in one batch and joined with the original separators. `--no-chunk` turns this off.
+- **Output limit per input**: `min(--max-new-tokens, 2 x response tokens + 64)`, which covers
+  99.8% of the V2 training targets, instead of one large fixed limit.
+- **Loop guard**: generation stops when a sentence or line of 5+ words repeats right after itself
+  or appears 3 times (more often than in the input), or `[NL]` repeats 4+ times. The repetition
+  is cut off and the result flagged. `--no-loop-guard` turns this off.
+- **`needs_review`** is set for marker issues, a trimmed loop, an echoed prompt, a hit length
+  limit or a truncated input.
+
+Measured on 40 long inputs (each 3 real responses joined), compared with raising
+`--max-source-len 2048 --max-new-tokens 1024` and feeding the whole input:
+
+| Model | Whole input, raised limits | Chunked with the guards |
+| --- | --- | --- |
+| Flan-T5 v2: outputs needing review | 18 / 40 | 4 / 40 |
+| LongT5 v2: outputs needing review | 26 / 40 | 18 / 40 |
+
+LongT5 v2's remaining issues are mostly dropped `<card>` blocks and disclaimers: it never learned
+the `[CARDn]` and `[DISC]` placeholders (probability below 0.01 on held-out targets, against
+0.89-0.97 for Flan-T5 v2), so inference settings can't fix them.
 
 ## Retraining
 
@@ -127,6 +154,5 @@ batch 2 × gradient accumulation 8, 8 epochs, keeping the checkpoint with the lo
   matched the target exactly (free-form rewriting rarely matches exactly).
 - It adds facts much less often than v0.1.0, but still sometimes does. For example, it added
   "accessed through online banking" to a savings-account response. Review its output before using it.
-- On very short inputs it can loop, repeating a bullet line until the length limit and dropping
-  the citation. `--no-repeat-ngram-size 6` fixes this but occasionally drops a repeated marker, so
-  it is off by default. `infer_t5.py` warns when an output hits the length limit.
+- On very short inputs it can loop, repeating a bullet line. The loop guard in `infer_t5.py` stops
+  and trims such outputs and flags them for review.
