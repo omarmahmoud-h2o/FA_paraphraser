@@ -40,6 +40,14 @@ unzip fa-paraphraser-data-v2.zip      # optional, only needed to retrain
 | [longt5-v1.0.0](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/longt5-v1.0.0) | Same as v2.0.0, `google/long-t5-local-base`, 10 epochs on a Mac | 38% | Experimental prerelease: trained with wrong gradients (MPS gradient checkpointing); loops, invents facts |
 | [v0.1.0](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/v0.1.0) | 1,946 train / 102 held-out pairs | 79% | Memorised product facts; some misleading training samples |
 
+Newer training data, with no model trained on it yet: [data-v3](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/data-v3)
+has `t5_train_V3.jsonl` (3,631 pairs, same format and `short` instruction as V2, duplicate inputs removed).
+
+```bash
+gh release download data-v3 -R omarmahmoud-h2o/FA_paraphraser && shasum -a 256 -c SHA256SUMS
+unzip fa-paraphraser-data-v3.zip && uv run train_t5.py --data t5_train_V3.jsonl --no-push
+```
+
 After unzipping, the model is in `outputs/t5-compliance-rewriter/final`. Without `--model`, `infer_t5.py` uses the most
 recently trained `outputs/*/final`, with the input/output length limits that model was trained with.
 
