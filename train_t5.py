@@ -395,7 +395,7 @@ def main():
         per_device_train_batch_size=a.batch_size,
         per_device_eval_batch_size=a.batch_size,
         gradient_accumulation_steps=a.grad_accum,
-        activation_checkpointing=a.gradient_checkpointing,
+        gradient_checkpointing=a.gradient_checkpointing,
         train_sampling_strategy="group_by_length",  # batches of similar length: much less padding
         # release the MPS allocator cache often (batch shapes vary); CUDA's allocator copes on its own
         torch_empty_cache_steps=10 if device == "mps" else None,
