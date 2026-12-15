@@ -58,7 +58,8 @@ _RULES = (
     "delete the sentence. Keep every fact, rate, fee and feature that is not advice; "
     "add no new facts or numbers. Keep tone, greeting and sign-off. Keep every [CIT], "
     "[CARD], [DISC] and [NL] token exactly. Add no disclaimers and never mention that "
-    "the response was changed. Use Australian English."
+    "the response was changed. Use Australian English. Make only the minimum changes "
+    "necessary to achieve compliance."
 )
 
 # Condensed from rewrite_brief.ENRICHED_DESCRIPTIONS.
@@ -88,7 +89,7 @@ INSTRUCTIONS = {
 TEMPLATE_WITH_QUESTION = "{instruction} question: {question} | response: {response}"
 TEMPLATE_RESPONSE_ONLY = "{instruction} response: {response}"
 
-QUESTION_COL, RESPONSE_COL, TARGET_COL = "question", "response", "rewritten_response"
+QUESTION_COLS, RESPONSE_COL, TARGET_COL = ("question", "user_question"), "response", "rewritten_response"
 
 ADDITIONAL_TOKENS = (
     ["[NL]", "[DISC]"]
@@ -199,8 +200,9 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("src")
     ap.add_argument("out")
-    ap.add_argument("--question-dropout", type=float, default=0.5,
-                    help="share of rows whose question is removed (1.0 = response-only)")
+    ap.add_argument("--question-dropout", type=float, default=1.0,
+                    help="share of rows whose question is removed (default 1.0 = response-only, because "
+                         "production has no user question; 0.5 if it is sometimes available)")
     ap.add_argument("--instruction", choices=sorted(INSTRUCTIONS), default="short")
     ap.add_argument("--seed", type=int, default=13)
     a = ap.parse_args()
@@ -209,7 +211,8 @@ if __name__ == "__main__":
     n = empty = failed = flagged = with_q = 0
     with open(a.out, "w", encoding="utf-8") as o, open(issues_path, "w", encoding="utf-8") as log:
         for i, row in enumerate(read_rows(a.src), start=1):
-            q, r, t = row.get(QUESTION_COL), row.get(RESPONSE_COL), row.get(TARGET_COL)
+            q = next((row[c] for c in QUESTION_COLS if (row.get(c) or "").strip()), None)
+            r, t = row.get(RESPONSE_COL), row.get(TARGET_COL)
             if not r or not t:
                 empty += 1
                 continue

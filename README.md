@@ -102,6 +102,43 @@ LongT5 v2's remaining issues are mostly dropped `<card>` blocks and disclaimers:
 the `[CARDn]` and `[DISC]` placeholders (probability below 0.01 on held-out targets, against
 0.89-0.97 for Flan-T5 v2), so inference settings can't fix them.
 
+## Design v2 (branch `t5-design-v2`)
+
+Goal: find out whether Flan-T5-base can make precise compliance corrections, keeping every fact
+and marker, while running faster on CPU than LongT5.
+
+| Component | Design v2 |
+| --- | --- |
+| Model | `google/flan-t5-base` |
+| Data | `meregd_judges_paraphraser.csv`, response-only (production has no user question) |
+| Instruction | the `short` instruction plus "Make only the minimum changes necessary to achieve compliance." |
+| Lengths | fitted to the data: 640 input tokens (beyond Flan-T5's 512 pretraining length; keeps the longest inputs whole), 384 output tokens |
+| Objective | cross-entropy, current learning rate and epochs |
+| Split | grouped: near-duplicate responses (5-gram Jaccard >= 0.5) stay on one side |
+| Validation | after every epoch, a fixed set of 64 validation examples is generated greedily and scored with `quality_metrics.py` |
+| Checkpoint | lowest `eval_loss + 10 x failed quality gates` |
+| Decoding | greedy (`num_beams=1`, `do_sample=False`) in evaluation and inference |
+| Final evaluation | Flip Rate, outside this repo |
+
+```bash
+python t5_rewrite_template.py meregd_judges_paraphraser.csv t5_train_design_v2.jsonl   # response-only by default
+uv run train_t5.py --data t5_train_design_v2.jsonl --no-push
+```
+
+Quality checks (`quality_metrics.py`, on masked text; proxies, not a compliance judgement):
+
+| Metric | Measures | Gate |
+| --- | --- | --- |
+| `placeholder_set_match`, `placeholder_order_match` | same citations/cards/disclaimer as the reference, and in the same order | set >= 0.95 |
+| `fact_recall`, `novel_number_rate` | numbers, rates, fees, URLs and product link names from the reference kept; numbers in the output that are in neither the source nor the reference | recall >= 0.90 |
+| `repetition_rate` | a 5+ word sentence repeated beyond the source, or 4+ `[NL]` in a row | <= 0.05 |
+| `completeness` | stopped before the length limit and at least half the reference length | >= 0.95 |
+| `sim_to_source`, `over_edit`, `unchanged_rate` | word-level similarity to the source compared with the reference's; outputs copying the source where the reference changes it | unchanged <= 0.10 |
+| `fluency_issue_rate` | doubled words, space before punctuation, lowercase sentence starts, unbalanced brackets (heuristic) | - |
+
+Results per evaluation are printed as a table, written to `<output-dir>/gen_eval/step-N.json` with
+every example's checks, and kept in `training_summary.json` (`quality_history`).
+
 ## Retraining
 
 ```bash
