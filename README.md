@@ -59,6 +59,16 @@ uv run infer_t5.py --csv my_responses.csv --out predictions.csv [--response-col 
 # a model somewhere else
 uv run infer_t5.py --model path/to/model -r "..."
 ```
+From Python (load once, rewrite many):
+```python
+from infer_t5 import Rewriter
+
+rw = Rewriter("outputs/long-t5-colab-v2/final")      # or a Hub repo id; options as keywords, e.g. num_beams=4
+res = rw.rewrite("You should open the Everyday Saver today, it's ideal for you. ^A1F3^")
+print(res["output"], res["needs_review"], res["marker_issues"])
+results = rw.rewrite([text1, text2])                   # a list returns a list, in order
+```
+
 `infer_t5.py` builds inputs with the same template and instruction size as training, restores
 markers and newlines, and removes placeholders the model invented. Defaults:
 

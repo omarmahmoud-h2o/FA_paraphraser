@@ -183,7 +183,7 @@ class LoopAndLengthStop(StoppingCriteria):
         return torch.tensor(done, dtype=torch.bool, device=input_ids.device)
 
 
-def parse_args():
+def build_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", help="local folder or Hub repo id (default: latest outputs/*/final)")
     src = ap.add_mutually_exclusive_group()
@@ -219,7 +219,11 @@ def parse_args():
     ap.add_argument("--no-loop-guard", action="store_true", help="don't stop or trim repeating outputs")
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--show-input", action="store_true", help="print the masked model input too")
-    return ap.parse_args()
+    return ap
+
+
+def parse_args(argv=None):
+    return build_parser().parse_args(argv)
 
 
 def model_file(model, name):
@@ -244,7 +248,30 @@ def load_template(model):
 
 
 class Rewriter:
-    def __init__(self, a):
+    """Load once, rewrite many.
+
+        from infer_t5 import Rewriter
+        rw = Rewriter("outputs/long-t5-colab-v2/final")          # or a Hub repo id; None = latest
+        rw = Rewriter("path/to/model", num_beams=4, chunk_tokens=150)
+        res = rw.rewrite("You should open the Everyday Saver today. ^A1F3^")   # one dict
+        many = rw.rewrite([text1, text2])                                     # list of dicts
+
+    Options are the command-line flags with underscores (num_beams, max_new_tokens,
+    max_source_len, chunk_tokens, no_chunk, no_loop_guard, use_question, batch_size, ...)
+    and the same defaults. They can be changed later via rw.a, e.g. rw.a.num_beams = 4."""
+
+    def __init__(self, model=None, **options):
+        if isinstance(model, argparse.Namespace):  # from the command line
+            a = model
+        else:
+            a = parse_args([])
+            valid = vars(a)
+            unknown = sorted(set(options) - set(valid))
+            if unknown:
+                raise TypeError(f"unknown option(s) {unknown}; valid: {sorted(k for k in valid if k != 'model')}")
+            for k, v in options.items():
+                setattr(a, k, v)
+            a.model = model
         a.model = a.model or latest_model()
         if not a.model:
             sys.exit("No trained model under outputs/*/final; train first or pass --model <folder or repo id>")
@@ -338,8 +365,12 @@ class Rewriter:
 
     @torch.no_grad()
     def rewrite(self, responses, questions=None):
-        """Rewrite a list of responses. Returns dicts with output, marker_issues, truncated,
-        hit_max_new_tokens, loop_trimmed, chunks, needs_review and input."""
+        """Rewrite one response (str -> dict) or a list (-> list of dicts, same order). Each dict
+        has output, marker_issues, truncated, hit_max_new_tokens, loop_trimmed, prompt_echo,
+        chunks, needs_review and input."""
+        if isinstance(responses, str):
+            q = [questions] if isinstance(questions, str) or questions is None else questions
+            return self.rewrite([responses], q)[0]
         questions = questions or [None] * len(responses)
         if not self.use_question:
             if any(questions) and not self.question_note_shown:
