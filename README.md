@@ -35,6 +35,7 @@ unzip fa-paraphraser-data-v2.zip      # optional, only needed to retrain
 | Release | Data | Held-out marker match | Notes |
 | --- | --- | --- | --- |
 | [v2.0.0](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/v2.0.0) | 3,848 train / 202 held-out pairs, cleaned and more varied | 99% | Recommended |
+| [longt5-v4.0.0](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/longt5-v4.0.0) | [data-v3](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/data-v3): 3,450 train / 181 held-out pairs, `google/long-t5-local-base`, 10 epochs on Kaggle | 76% | Experimental prerelease, best LongT5 so far: drops `[CARD1]`/`[DISC]` about half as often as longt5-v3 |
 | [longt5-v3.0.0](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/longt5-v3.0.0) | Same as v2.0.0, `google/long-t5-local-base`, 8 epochs on Kaggle | 65% | Experimental prerelease: no better than longt5-v2 on markers (still drops `[CARD1]`/`[DISC]`); half as many loops, more extra `[CIT]` |
 | [longt5-v2.0.0](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/longt5-v2.0.0) | Same as v2.0.0, `google/long-t5-local-base`, 5 epochs on Colab | 65% | Experimental prerelease: swaps `[CARD1]`/`[DISC]` for `[CIT1]`, occasional copy errors |
 | [longt5-v1.0.0](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/longt5-v1.0.0) | Same as v2.0.0, `google/long-t5-local-base`, 10 epochs on a Mac | 38% | Experimental prerelease: trained with wrong gradients (MPS gradient checkpointing); loops, invents facts |
