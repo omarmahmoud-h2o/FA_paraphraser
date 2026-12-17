@@ -17,39 +17,35 @@ All scripts are [uv](https://docs.astral.sh/uv/) scripts: `uv run <script>` inst
 ## Download the model and data
 
 The trained model and the data are attached to each release. The current one is
-[v2.0.0](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/v2.0.0):
+[v3.0.0](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/v3.0.0):
 
 | Asset | Contents |
 | --- | --- |
-| `t5-compliance-rewriter-v2-flan-t5-base.zip` | Best checkpoint (epoch 5 of 8), tokenizer with placeholder tokens, template copy, training summary |
-| `fa-paraphraser-data-v2.zip` | `meregd_judges_paraphraser.csv` (source) and `t5_train_V2.jsonl` (4,050 training pairs) |
+| `t5-compliance-rewriter-v3-flan-t5-base.zip` | Best checkpoint, tokenizer with placeholder tokens, template copy, training summary |
+| `fa-paraphraser-data-v3.zip` | `t5_train_V3.jsonl` (3,631 training pairs, same format and `short` instruction as V2) |
 | `SHA256SUMS` | Checksums for both zips |
 
 ```bash
-gh release download v2.0.0 -R omarmahmoud-h2o/FA_paraphraser --pattern '*.zip' --pattern SHA256SUMS
+gh release download v3.0.0 -R omarmahmoud-h2o/FA_paraphraser
 shasum -a 256 -c SHA256SUMS
-mkdir -p outputs/t5-compliance-rewriter && unzip t5-compliance-rewriter-v2-flan-t5-base.zip -d outputs/t5-compliance-rewriter
-unzip fa-paraphraser-data-v2.zip      # optional, only needed to retrain
+mkdir -p outputs/t5-compliance-rewriter-v3 && unzip t5-compliance-rewriter-v3-flan-t5-base.zip -d outputs/t5-compliance-rewriter-v3
+unzip fa-paraphraser-data-v3.zip      # optional, only needed to retrain
 ```
 
 | Release | Data | Held-out marker match | Notes |
 | --- | --- | --- | --- |
-| [v2.0.0](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/v2.0.0) | 3,848 train / 202 held-out pairs, cleaned and more varied | 99% | Recommended |
+| [v3.0.0](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/v3.0.0) | [data-v3](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/data-v3): 3,450 train / 181 held-out pairs, `google/flan-t5-base`, 10 epochs | 86% | **Recommended.** On 159 unseen evaluation responses, leaves advice phrases in 14% of rewrites (v2.0.0: 50%) and adds numbers in 2% (v2.0.0: 16%) |
+| [v2.0.0](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/v2.0.0) | 3,848 train / 202 held-out pairs, cleaned and more varied | 99% | Previous default; often leaves advice in on unseen responses |
 | [longt5-v4.0.0](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/longt5-v4.0.0) | [data-v3](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/data-v3): 3,450 train / 181 held-out pairs, `google/long-t5-local-base`, 10 epochs on Kaggle | 76% | Experimental prerelease, best LongT5 so far: drops `[CARD1]`/`[DISC]` about half as often as longt5-v3 |
 | [longt5-v3.0.0](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/longt5-v3.0.0) | Same as v2.0.0, `google/long-t5-local-base`, 8 epochs on Kaggle | 65% | Experimental prerelease: no better than longt5-v2 on markers (still drops `[CARD1]`/`[DISC]`); half as many loops, more extra `[CIT]` |
 | [longt5-v2.0.0](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/longt5-v2.0.0) | Same as v2.0.0, `google/long-t5-local-base`, 5 epochs on Colab | 65% | Experimental prerelease: swaps `[CARD1]`/`[DISC]` for `[CIT1]`, occasional copy errors |
 | [longt5-v1.0.0](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/longt5-v1.0.0) | Same as v2.0.0, `google/long-t5-local-base`, 10 epochs on a Mac | 38% | Experimental prerelease: trained with wrong gradients (MPS gradient checkpointing); loops, invents facts |
 | [v0.1.0](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/v0.1.0) | 1,946 train / 102 held-out pairs | 79% | Memorised product facts; some misleading training samples |
 
-Newer training data, with no model trained on it yet: [data-v3](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/data-v3)
-has `t5_train_V3.jsonl` (3,631 pairs, same format and `short` instruction as V2, duplicate inputs removed).
+Held-out marker match is measured on each release's own held-out pairs. Releases trained on different
+data were scored on different pairs, so their numbers don't compare directly; v3.0.0 and longt5-v4.0.0 share theirs.
 
-```bash
-gh release download data-v3 -R omarmahmoud-h2o/FA_paraphraser && shasum -a 256 -c SHA256SUMS
-unzip fa-paraphraser-data-v3.zip && uv run train_t5.py --data t5_train_V3.jsonl --no-push
-```
-
-After unzipping, the model is in `outputs/t5-compliance-rewriter/final`. Without `--model`, `infer_t5.py` uses the most
+After unzipping, the model is in `outputs/t5-compliance-rewriter-v3/final`. Without `--model`, `infer_t5.py` uses the most
 recently trained `outputs/*/final`, with the input/output length limits that model was trained with.
 
 ## Inference
