@@ -34,6 +34,7 @@ unzip fa-paraphraser-data-v3.zip      # optional, only needed to retrain
 
 | Release | Data | Held-out marker match | Notes |
 | --- | --- | --- | --- |
+| [v3.1.0](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/v3.1.0) | [data-v3.1](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/data-v3.1): same pairs as v3.0.0 with the `concise` instruction, `google/flan-t5-base`, 10 epochs | 97% | Same held-out pairs as v3.0.0: drops `[CARD]` in 3 outputs (v3.0.0: 21); on unseen evaluation responses as good as or slightly better than v3.0.0 |
 | [v3.0.0](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/v3.0.0) | [data-v3](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/data-v3): 3,450 train / 181 held-out pairs, `google/flan-t5-base`, 10 epochs | 86% | **Recommended.** On 159 unseen evaluation responses, leaves advice phrases in 14% of rewrites (v2.0.0: 50%) and adds numbers in 2% (v2.0.0: 16%) |
 | [v2.0.0](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/v2.0.0) | 3,848 train / 202 held-out pairs, cleaned and more varied | 99% | Previous default; often leaves advice in on unseen responses |
 | [longt5-v4.0.0](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/longt5-v4.0.0) | [data-v3](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/data-v3): 3,450 train / 181 held-out pairs, `google/long-t5-local-base`, 10 epochs on Kaggle | 76% | Experimental prerelease, best LongT5 so far: drops `[CARD1]`/`[DISC]` about half as often as longt5-v3 |
