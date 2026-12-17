@@ -197,7 +197,7 @@ def parse_args():
     ap.add_argument("--output-col", default="model_rewrite")
     ap.add_argument("--no-question", action="store_true", help="ignore the question column (response-only)")
     ap.add_argument("--limit", type=int, help="only the first N CSV rows")
-    ap.add_argument("--instruction", choices=["none", "short", "full"],
+    ap.add_argument("--instruction", choices=["none", "short", "full", "concise"],
                     help="override; must match training (read from training_summary.json)")
     ap.add_argument("--num-beams", type=int, default=1,
                     help="1 = greedy (default: ~6x faster on CPU than 4 beams, same held-out marker match "

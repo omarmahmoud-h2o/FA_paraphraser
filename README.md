@@ -45,6 +45,10 @@ unzip fa-paraphraser-data-v3.zip      # optional, only needed to retrain
 Held-out marker match is measured on each release's own held-out pairs. Releases trained on different
 data were scored on different pairs, so their numbers don't compare directly; v3.0.0 and longt5-v4.0.0 share theirs.
 
+[data-v3.1](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/data-v3.1) has
+`t5_train_V3_concise.jsonl`: the same pairs as data-v3 with the shorter `concise` instruction (142 Flan-T5 tokens
+instead of 189, condensed from the production rewriter prompt), leaving more of Flan-T5's 512-token input for the response.
+
 After unzipping, the model is in `outputs/t5-compliance-rewriter-v3/final`. Without `--model`, `infer_t5.py` uses the most
 recently trained `outputs/*/final`, with the input/output length limits that model was trained with.
 

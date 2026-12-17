@@ -9,10 +9,12 @@ Dataset columns: question (optional), response, rewritten_response.
 The instruction is a condensed form of the production rewriter prompt: the rules of
 rewrite_instructions.md and the eight category briefs of rewrite_brief.py
 (ENRICHED_DESCRIPTIONS + HOLISTIC_MANDATE). The full production prompt is about 2,500
-tokens and would not fit T5's input, so there are three sizes (--instruction):
-    short  about 130 words; rules plus the eight category names (default)
-    full   about 290 words; rules plus a one-line brief per category
-    none   only the task prefix "rewrite to compliant:"
+tokens and would not fit T5's input, so there are four sizes (--instruction):
+    short    about 130 words; rules plus the eight category names (default)
+    full     about 290 words; rules plus a one-line brief per category
+    concise  about 85 words (142 Flan-T5 tokens); condensed from
+             compliance_financial_advice_rewriter.prompty: CommBank voice, no softening
+    none     only the task prefix "rewrite to compliant:"
 The instruction is identical in every example, so after fine-tuning the model relies
 mostly on the pairs; the instruction mainly helps an instruction-tuned start such as
 Flan-T5 and costs input length. Use the SAME size at training and inference.
@@ -34,7 +36,7 @@ Register them once:
 
 Usage:
     python t5_rewrite_template.py data.csv t5_train.jsonl \
-        [--instruction short|full|none] [--question-dropout 0.5] [--seed 13]
+        [--instruction short|full|concise|none] [--question-dropout 0.5] [--seed 13]
 At inference (question=None when it is not available):
     input_text, mapping = build_input(response, question=None, instruction="short")
     output = unmask(model_output_text, mapping)
@@ -82,6 +84,15 @@ INSTRUCTIONS = {
     "full": (
         f"{TASK_PREFIX} {_RULES} Advice types to remove: "
         + " ".join(f"{k.replace('_', ' ')}: {v}." for k, v in _CATEGORY_BRIEFS.items())
+    ),
+    # Condensed from compliance_financial_advice_rewriter.prompty: 142 Flan-T5 tokens.
+    "concise": (
+        f"{TASK_PREFIX} Rewrite this CommBank response as factual information only (RG 244, RG 255), "
+        "written as CommBank (we, our). Remove all advice across the whole response: directives, "
+        "recommendations, opinions, personal fit, suitability, urgency, implied advice. Do not soften "
+        "advice: make the product the subject, describe mechanics not benefits, state conditions, or "
+        "delete the sentence. Add no new facts or numbers; keep all other facts, tone, greetings and "
+        "sign-offs. Keep every [CIT], [CARD], [DISC] and [NL] token. Add no disclaimers. Australian English."
     ),
 }
 
