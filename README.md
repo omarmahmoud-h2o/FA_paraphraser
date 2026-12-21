@@ -50,6 +50,11 @@ data were scored on different pairs, so their numbers don't compare directly; v3
 `t5_train_V3_concise.jsonl`: the same pairs as data-v3 with the shorter `concise` instruction (142 Flan-T5 tokens
 instead of 189, condensed from the production rewriter prompt), leaving more of Flan-T5's 512-token input for the response.
 
+[data-v3.2](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/data-v3.2) has
+`t5_train_V3_concise_v2.jsonl`: the same pairs with the `concise_v2` instruction (172 tokens), which adds a rule against
+benefit and promotional wording (flexible, designed to help, extra benefits, ideal, generally considered) that v3.1.0
+copies from its inputs.
+
 After unzipping, the model is in `outputs/t5-compliance-rewriter-v3/final`. Without `--model`, `infer_t5.py` uses the most
 recently trained `outputs/*/final`, with the input/output length limits that model was trained with.
 
