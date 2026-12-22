@@ -216,10 +216,14 @@ class Prompter:
         return self.tok(self.source(input_text), add_special_tokens=self.format == "plain")["input_ids"]
 
     def target_ids(self, target_text):
-        # No <bos> (the decoder starts from it), and <eos> so the model learns to stop.
-        return self.tok(self.text(target_text), add_special_tokens=False)["input_ids"] + [self.tok.eos_token_id]
+        ids = self.tok(
+            self.text(target_text),
+            add_special_tokens=False
+        )["input_ids"]
 
+        eot_id = self.tok.convert_tokens_to_ids("<end_of_turn>")
 
+        return ids + [eot_id, self.tok.eos_token_id]
 class Seq2SeqData(torch.utils.data.Dataset):
     def __init__(self, rows, prompter, max_src, max_tgt):
         self.items, self.truncated = [], 0
