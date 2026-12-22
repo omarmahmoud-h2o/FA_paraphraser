@@ -24,10 +24,13 @@ checkpoint (google/t5gemma-s-s-prefixlm-it, -ul2-it); a checkpoint without a cha
 (the pretrained ones) gets the plain input_text (--prompt-format plain).
 
 Differences from Flan-T5, all recorded in training_summary.json so inference can match:
-  - Newlines: Gemma's tokenizer has them, so the template's [NL] placeholders are turned back
-    into real newlines in inputs and targets (--keep-nl to train on [NL] instead).
-  - Markers [CIT1..20], [CARD1..5], [DISC] stay as plain text (a few tokens each); no tokens are
-    added, so the 256k-row embeddings and the tied output layer are left as they are.
+  - Unmasked data (recommended): a JSONL built with t5_rewrite_template.py --no-mask (instruction
+    concise_v2_raw) keeps ^ID^ citations, <card> blocks, <PROD_DISCLAIMER> and newlines exactly as
+    written; Gemma's tokenizer has all of them. Detected from the data ("masking": "none").
+  - Masked data (the Flan-T5 JSONLs): the [NL] placeholders in the response and target become real
+    newlines (--keep-nl to keep [NL]); the instruction is left as written, so its own mention of
+    "[NL]" survives ("nl_scope": "response"). [CIT1..20], [CARD1..5], [DISC] stay as plain text.
+  - No tokens are added, so the 256k-row embeddings and the tied output layer are left as they are.
   - Length: T5Gemma is not limited to 512 input tokens, so by default the whole input fits
     (the longest example rounded up to 64, capped at --max-context, default 2048).
   - Attention is eager: T5Gemma has no SDPA kernel (attention softcapping), and Gemma 2 models
@@ -179,20 +182,28 @@ def detect_instruction(rows):
 
 class Prompter:
     """Turns a template input_text / target_text into model text. Saved in training_summary.json
-    (prompt_format, newlines) so inference builds the same encoder input."""
+    (prompt_format, masking, newlines, nl_scope) so inference builds the same encoder input."""
 
-    def __init__(self, tok, prompt_format, keep_nl):
+    def __init__(self, tok, prompt_format, keep_nl, masked=True, instruction_text=""):
         if prompt_format == "auto":
             prompt_format = "chat" if getattr(tok, "chat_template", None) else "plain"
         if prompt_format == "chat" and not getattr(tok, "chat_template", None):
             sys.exit("--prompt-format chat, but this tokenizer has no chat template (use an -it checkpoint)")
         self.tok, self.format, self.keep_nl = tok, prompt_format, keep_nl
+        self.masked, self.prefix = masked, instruction_text + " " if instruction_text else ""
 
     def text(self, s):
-        return s if self.keep_nl else _NL.sub("\n", s)
+        """Target text: [NL] placeholders become newlines (masked data); unmasked text as written."""
+        return s if self.keep_nl or not self.masked else _NL.sub("\n", s)
+
+    def source_text(self, s):
+        """Like text(), but the instruction is left alone: only the response part is converted."""
+        if self.prefix and s.startswith(self.prefix):
+            return self.prefix + self.text(s[len(self.prefix):])
+        return self.text(s)
 
     def source(self, input_text):
-        user = self.text(input_text)
+        user = self.source_text(input_text)
         if self.format == "plain":
             return user
         return self.tok.apply_chat_template([{"role": "user", "content": user}], tokenize=False,
@@ -249,7 +260,8 @@ def stop_token_ids(tok):
 
 @torch.no_grad()
 def generation_eval(model, prompter, rows, max_src, max_tgt, num_beams, batch_size=8):
-    """Exact match and marker preservation ([CIT]/[CARD]/[DISC] set matches the gold) on held-out rows."""
+    """Exact match and marker preservation (the set of citations/cards/disclaimer matches the gold:
+    placeholders for masked data, the raw ^ID^ / <card> / <PROD_DISCLAIMER> markers otherwise)."""
     tok = prompter.tok
     model.eval()
     preds = []
@@ -261,7 +273,8 @@ def generation_eval(model, prompter, rows, max_src, max_tgt, num_beams, batch_si
     norm = lambda s: " ".join(s.split())
     gold = [prompter.text(r["target_text"]) for r in rows]
     exact = sum(norm(p) == norm(g) for p, g in zip(preds, gold)) / len(rows)
-    markers = sum(set(_PH.findall(p)) == set(_PH.findall(g)) for p, g in zip(preds, gold)) / len(rows)
+    found = (lambda t: set(_PH.findall(t))) if prompter.masked else (lambda t: set(tpl._markers(t)))
+    markers = sum(found(p) == found(g) for p, g in zip(preds, gold)) / len(rows)
     samples = [{"input": r["input_text"][-400:], "target": g, "prediction": p}
                for p, g, r in list(zip(preds, gold, rows))[:5]]
     return {"exact_match": round(exact, 4), "marker_match": round(markers, 4), "n": len(rows)}, samples
@@ -281,15 +294,16 @@ tags: [t5gemma, text2text-generation, rewriting, compliance]
 (RG 244 / RG 255). Trained on {n_train} pairs, evaluated on {n_eval} held-out pairs.
 
 - Instruction used in training: **`{instruction}`**; prompt format **`{prompt_format}`**;
-  newlines **`{newlines}`** (use the same at inference)
+  masking **`{masking}`**; newlines **`{newlines}`** (use the same at inference; `infer_t5.py` reads
+  them from `training_summary.json`)
 - Epochs: {epochs}, learning rate {lr}, effective batch size {eff_bs}, dropout {dropout}
 - Held-out eval loss: {eval_loss}
 - Held-out generation metrics (beam {beams}): {gen_metrics}
 
 ## Usage
 
-The input is built with the same template and masking as training (`t5_rewrite_template.py` is
-included in this repo), then wrapped as the user turn of the chat template.
+The input is built with the same template as training (`t5_rewrite_template.py` is included in
+this repo), then wrapped as the user turn of the chat template. Or use `infer_t5.py --model {repo}`.
 
 ```python
 import importlib.util, re
@@ -303,12 +317,16 @@ tok = AutoTokenizer.from_pretrained(repo)
 model = AutoModelForSeq2SeqLM.from_pretrained(repo, attn_implementation="eager")
 
 response = "You should open the Everyday account today, it's the best option for you. ^A1F3^"
-text, mapping = tpl.build_input(response, question=None, instruction="{instruction}")
-text = re.sub(r" ?\\[NL\\] ?", "\\n", text)  # newlines: native
+masked = {masked}  # False: markers and newlines stay as written
+text, mapping = tpl.build_input(response, question=None, instruction="{instruction}", masked=masked)
+if masked:  # [NL] placeholders in the response become newlines (the instruction is left as written)
+    prefix = tpl.INSTRUCTIONS["{instruction}"] + " "
+    text = prefix + re.sub(r" ?\\[NL\\] ?", "\\n", text[len(prefix):])
 prompt = tok.apply_chat_template([{{"role": "user", "content": text}}], tokenize=False, add_generation_prompt=True)
 ids = tok(prompt, return_tensors="pt", add_special_tokens=False)
 out = model.generate(**ids, max_new_tokens={max_tgt}, num_beams={beams})
-print(tpl.unmask(tok.decode(out[0], skip_special_tokens=True).strip(), mapping))
+output = tok.decode(out[0], skip_special_tokens=True).strip()
+print(tpl.unmask(output, mapping) if masked else output)
 ```
 """
 
@@ -359,8 +377,17 @@ def main():
         raise
     if tok.pad_token is None:
         sys.exit("tokenizer has no pad token")
-    prompter = Prompter(tok, a.prompt_format, a.keep_nl)
-    print(f"prompt format: {prompter.format}, newlines: {'[NL] placeholders' if a.keep_nl else 'native'}")
+    # Masked (placeholders) or unmasked data: look at the responses and targets, not the instruction.
+    instr_text = tpl.INSTRUCTIONS.get(instruction, "")
+    placeholder = re.compile(r"\[(?:NL|CIT\d+|CARD\d+|DISC)\]")
+    masked = any(placeholder.search(r["input_text"][len(instr_text):] + r["target_text"])
+                 for r in train_rows + eval_rows)
+    if not masked and instruction not in getattr(tpl, "RAW_INSTRUCTIONS", ()):
+        print(f"WARNING: unmasked data but instruction '{instruction}' names placeholders; "
+              f"build it with --instruction concise_v2_raw")
+    prompter = Prompter(tok, a.prompt_format, a.keep_nl, masked, instr_text)
+    print(f"prompt format: {prompter.format}, masking: {'placeholders' if masked else 'none (text as written)'}, "
+          f"newlines: {'[NL] placeholders' if masked and a.keep_nl else 'native'}")
 
     a.precision = pick_precision(a.precision, device)
     # Weights stay fp32; bf16/fp16 only run the forward/backward in mixed precision.
@@ -454,7 +481,8 @@ def main():
         (final_dir / "eval_samples.json").write_text(json.dumps(samples, indent=2, ensure_ascii=False))
 
     summary = {"base_model": a.model, "architecture": "t5gemma", "instruction": instruction,
-               "prompt_format": prompter.format, "newlines": "placeholder" if a.keep_nl else "native",
+               "prompt_format": prompter.format, "masking": "placeholders" if masked else "none",
+               "newlines": "placeholder" if masked and a.keep_nl else "native", "nl_scope": "response",
                "eval_loss": eval_metrics["eval_loss"], "generation": gen_metrics,
                "n_train": len(train_rows), "n_eval": len(eval_rows), "question_rate": round(question_rate, 4),
                "n_params": n_params, "args": vars(a)}
@@ -462,6 +490,7 @@ def main():
     (final_dir / "README.md").write_text(MODEL_CARD.format(
         base=a.model, repo=repo_id or "path/to/model", n_train=len(train_rows), n_eval=len(eval_rows),
         instruction=instruction, prompt_format=prompter.format, newlines=summary["newlines"],
+        masking=summary["masking"], masked=masked,
         epochs=a.epochs if a.max_steps <= 0 else f"{a.max_steps} steps", lr=a.lr,
         eff_bs=a.batch_size * a.grad_accum, dropout=a.dropout, eval_loss=round(eval_metrics["eval_loss"], 4),
         beams=a.num_beams, gen_metrics=gen_metrics, max_tgt=a.max_target_len))

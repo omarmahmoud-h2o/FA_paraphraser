@@ -9,12 +9,13 @@ Dataset columns: question (optional), response, rewritten_response.
 The instruction is a condensed form of the production rewriter prompt: the rules of
 rewrite_instructions.md and the eight category briefs of rewrite_brief.py
 (ENRICHED_DESCRIPTIONS + HOLISTIC_MANDATE). The full production prompt is about 2,500
-tokens and would not fit T5's input, so there are five sizes (--instruction):
+tokens and would not fit T5's input, so there are six sizes (--instruction):
     short    about 130 words; rules plus the eight category names (default)
     full     about 290 words; rules plus a one-line brief per category
     concise  about 85 words (142 Flan-T5 tokens); condensed from
              compliance_financial_advice_rewriter.prompty: CommBank voice, no softening
     concise_v2  concise plus a rule against benefit and promotional wording (172 tokens)
+    concise_v2_raw  concise_v2 for unmasked text: names the real markers instead of placeholders
     none     only the task prefix "rewrite to compliant:"
 The instruction is identical in every example, so after fine-tuning the model relies
 mostly on the pairs; the instruction mainly helps an instruction-tuned start such as
@@ -35,9 +36,15 @@ Register them once:
     tokenizer.add_tokens(ADDITIONAL_TOKENS)
     model.resize_token_embeddings(len(tokenizer))
 
+Unmasked (--no-mask, build_input(..., masked=False)): for tokenizers that have "<", "^" and
+newlines (T5Gemma), the response and rewrite are kept exactly as written: ^ID^ citations, <card>
+blocks, <PROD_DISCLAIMER> and real newlines. Use it with an instruction that names the real
+markers (concise_v2_raw); the mapping is empty and unmask() is not needed.
+
 Usage:
     python t5_rewrite_template.py data.csv t5_train.jsonl \
-        [--instruction short|full|concise|concise_v2|none] [--question-dropout 0.5] [--seed 13]
+        [--instruction short|full|concise|concise_v2|concise_v2_raw|none] [--no-mask]
+        [--question-dropout 0.5] [--seed 13]
 At inference (question=None when it is not available):
     input_text, mapping = build_input(response, question=None, instruction="short")
     output = unmask(model_output_text, mapping)
@@ -107,7 +114,21 @@ INSTRUCTIONS = {
         "all other facts, tone, greetings and sign-offs. Keep every [CIT], [CARD], [DISC] and [NL] token. "
         "Add no disclaimers. Australian English."
     ),
+    # concise_v2 for unmasked text (--no-mask, T5Gemma): names the markers as they are written.
+    "concise_v2_raw": (
+        f"{TASK_PREFIX} Rewrite this CommBank response as factual information only (RG 244, RG 255), "
+        "written as CommBank (we, our). Remove all advice across the whole response: directives, "
+        "recommendations, opinions, personal fit, suitability, urgency, implied advice. Remove benefit and "
+        "promotional wording (flexible, designed to help, extra benefits, ideal, generally considered, can "
+        "help you); state features as plain facts; keep product names. Do not soften advice: make the "
+        "product the subject, state conditions, or delete the sentence. Add no new facts or numbers; keep "
+        "all other facts, tone, greetings and sign-offs. Keep every ^citation^ marker, <card> block and "
+        "<PROD_DISCLAIMER> tag exactly as written. Add no disclaimers. Australian English."
+    ),
 }
+
+# Instructions written for unmasked text (they name the real markers).
+RAW_INSTRUCTIONS = {"concise_v2_raw"}
 
 TEMPLATE_WITH_QUESTION = "{instruction} question: {question} | response: {response}"
 TEMPLATE_RESPONSE_ONLY = "{instruction} response: {response}"
@@ -160,12 +181,15 @@ def unmask(text, mapping):
     return text
 
 
-def build_input(response, question=None, instruction="short"):
+def build_input(response, question=None, instruction="short", masked=True):
     """Fill the template; response-only when question is None or empty.
-    Returns (input_text, mapping)."""
+    Returns (input_text, mapping). masked=False keeps the text as written (empty mapping)."""
     instr = INSTRUCTIONS[instruction]
-    masked_response, mapping = mask(response)
-    masked_question, _ = mask(question)
+    if masked:
+        masked_response, mapping = mask(response)
+        masked_question, _ = mask(question)
+    else:
+        masked_response, mapping, masked_question = (response or "").strip(), {}, (question or "").strip()
     if masked_question:
         text = TEMPLATE_WITH_QUESTION.format(instruction=instr, question=masked_question,
                                              response=masked_response)
@@ -185,8 +209,15 @@ def _normalise(text):
     return _NEWLINE.sub("\n", text).strip()
 
 
-def build_example(response, rewritten_response, question=None, instruction="short"):
+def build_example(response, rewritten_response, question=None, instruction="short", masked=True):
     """Returns (example or None, issues). example is None only if the round trip fails."""
+    if not masked:
+        input_text, _ = build_input(response, question, instruction, masked=False)
+        src_m, tgt_m = set(_markers(response)), set(_markers(rewritten_response))
+        issues = [f"rewrite adds markers not in response: {sorted(tgt_m - src_m)}"] if tgt_m - src_m else []
+        if src_m - tgt_m:
+            issues.append(f"rewrite drops markers from response: {sorted(src_m - tgt_m)}")
+        return {"input_text": input_text, "target_text": rewritten_response.strip()}, issues
     input_text, mapping = build_input(response, question, instruction)
     # Keep the extended mapping: a rewrite may carry a marker the response does not.
     target_text, full_mapping = mask(rewritten_response, mapping)
@@ -227,7 +258,12 @@ if __name__ == "__main__":
                     help="share of rows whose question is removed (1.0 = response-only)")
     ap.add_argument("--instruction", choices=sorted(INSTRUCTIONS), default="short")
     ap.add_argument("--seed", type=int, default=13)
+    ap.add_argument("--no-mask", action="store_true",
+                    help="keep markers and newlines as written (T5Gemma); use --instruction concise_v2_raw")
     a = ap.parse_args()
+    if a.no_mask != (a.instruction in RAW_INSTRUCTIONS):
+        print(f"WARNING: --instruction {a.instruction} is written for "
+              f"{'unmasked' if a.instruction in RAW_INSTRUCTIONS else 'masked'} text")
     rng = random.Random(a.seed)
     issues_path = a.out.rsplit(".", 1)[0] + ".issues.jsonl"
     n = empty = failed = flagged = with_q = 0
@@ -239,7 +275,7 @@ if __name__ == "__main__":
                 continue
             if q and rng.random() < a.question_dropout:
                 q = None
-            ex, issues = build_example(r, t, q, a.instruction)
+            ex, issues = build_example(r, t, q, a.instruction, masked=not a.no_mask)
             if issues:
                 log.write(json.dumps({"row": i, "kept": ex is not None, "issues": issues},
                                      ensure_ascii=False) + "\n")

@@ -40,8 +40,9 @@ training data, so three guards keep generation within that range:
     itself or appears 3 times (more often than in the input), or when [NL] repeats 4+ times;
     the output is cut where the repetition starts and flagged.
 T5Gemma models (train_t5gemma.py; training_summary.json "architecture": "t5gemma") get the same
-template input with real newlines instead of [NL] and wrapped in the chat template, as in training;
-their output newlines are turned back into [NL] before the loop guard and unmasking.
+template input wrapped in the chat template, as in training. Unmasked models ("masking": "none")
+get the response exactly as written (^ID^, <card>, <PROD_DISCLAIMER>, newlines); masked ones get
+real newlines instead of [NL]. Output newlines are turned back into [NL] for the loop guard only.
 Every result has a needs_review flag: marker issues, a trimmed loop, an echoed prompt, a hit
 output limit or a truncated input. Questions are only passed to models trained with them
 (training_summary.json question_rate; the v1/v2 data has none).
@@ -275,6 +276,8 @@ class Rewriter:
         self.t5gemma = info.get("architecture") == "t5gemma"
         self.chat = info.get("prompt_format") == "chat"
         self.native_nl = info.get("newlines") == "native"
+        self.raw = info.get("masking") == "none"             # unmasked training data (T5Gemma)
+        self.nl_scope = info.get("nl_scope", "all")          # older T5Gemma models converted [NL] everywhere
         load_kwargs = {"attn_implementation": "eager"} if self.t5gemma else {}  # no SDPA (softcapping)
         self.model = AutoModelForSeq2SeqLM.from_pretrained(a.model, dtype=torch.float32, **load_kwargs)
         self.model = self.model.to(self.device).eval()
@@ -298,10 +301,20 @@ class Rewriter:
     def ntok(self, text):
         return len(self.tok(text, verbose=False)["input_ids"])
 
+    def build(self, raw, question):
+        """Template input for one response (chunk): masked as in training, or as written."""
+        if self.raw:
+            return self.tpl.build_input(raw, question or None, self.instruction, masked=False)
+        return self.tpl.build_input(raw, question or None, self.instruction)  # older template copies: no masked=
+
     def model_text(self, text):
         """Template input -> the text the model was trained on (same for Flan-T5/LongT5)."""
-        if self.native_nl:
-            text = re.sub(r" ?\[NL\] ?", "\n", text)
+        if self.native_nl and not self.raw:
+            prefix = self.tpl.INSTRUCTIONS[self.instruction] + " "
+            if self.nl_scope == "response" and text.startswith(prefix):  # the instruction keeps its "[NL]"
+                text = prefix + re.sub(r" ?\[NL\] ?", "\n", text[len(prefix):])
+            else:
+                text = re.sub(r" ?\[NL\] ?", "\n", text)
         if self.chat:
             text = self.tok.apply_chat_template([{"role": "user", "content": text}], tokenize=False,
                                                 add_generation_prompt=True)
@@ -309,7 +322,7 @@ class Rewriter:
 
     def from_model(self, text):
         """Model output -> masked template text: real newlines back to [NL] (T5Gemma)."""
-        return re.sub(r"[ \t]*\n[ \t]*", " [NL] ", text).strip() if self.native_nl else text
+        return re.sub(r"[ \t]*\n[ \t]*", " [NL] ", text).strip() if self.native_nl or self.raw else text
 
     def ntok_model(self, text):
         """Tokens of a template input as the model sees it."""
@@ -318,11 +331,11 @@ class Rewriter:
     def plan(self, response, question):
         """Split a response into [(raw chunk, separator after it)]; one chunk if it fits."""
         response = response.strip()
-        build = lambda text: self.tpl.build_input(text, question or None, self.instruction)[0]
+        build = lambda text: self.build(text, question)[0]
         if self.a.no_chunk or self.ntok_model(build(response)) <= self.trained_source_len:
             return [(response, "")]
         # Budget on the response only: the instruction (and any question) is the same in every chunk.
-        fits = lambda text: self.ntok(self.tpl.mask(text)[0]) <= self.a.chunk_tokens
+        fits = lambda text: self.ntok(text if self.raw else self.tpl.mask(text)[0]) <= self.a.chunk_tokens
 
         def pieces(text, sep, level):
             """Pieces that fit (or can't be split further), keeping the separators."""
@@ -383,14 +396,18 @@ class Rewriter:
         plans = [self.plan(r, q) for r, q in zip(responses, questions)]
         for i, (chunks, q) in enumerate(zip(plans, questions)):
             for raw, _ in chunks:
-                text, mapping = self.tpl.build_input(raw, q or None, self.instruction)
+                text, mapping = self.build(raw, q)
                 # Not text.split(" response: "): the concise instructions contain "response:" too.
-                masked_resp = self.tpl.mask(raw)[0]
+                masked_resp = self.from_model(raw.strip()) if self.raw else self.tpl.mask(raw)[0]
+                resp_len = self.ntok(raw.strip() if self.raw else masked_resp)
+                marker_only = (not self.tpl._CIT.sub("", self.tpl._CARD.sub("", raw)).replace(self.tpl._DISC, "").strip()
+                               if self.raw else
+                               re.fullmatch(r"(?:\s|\[NL\]|" + _PH + r")*", masked_resp) is not None)
                 job = {"resp": i, "raw": raw, "text": text, "mapping": mapping,
                        "n_in": self.ntok_model(text), "stats": text_stats(masked_resp),
                        "limit": min(self.a.max_new_tokens,
-                                    math.ceil(OUTPUT_RATIO * self.ntok(masked_resp)) + OUTPUT_EXTRA),
-                       "marker_only": re.fullmatch(r"(?:\s|\[NL\]|" + _PH + r")*", masked_resp) is not None}
+                                    math.ceil(OUTPUT_RATIO * resp_len) + OUTPUT_EXTRA),
+                       "marker_only": marker_only}
                 jobs.append(job)
         todo = [j for j in jobs if not j["marker_only"]]
         for j in jobs:

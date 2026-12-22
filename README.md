@@ -56,6 +56,12 @@ instead of 189, condensed from the production rewriter prompt), leaving more of 
 benefit and promotional wording (flexible, designed to help, extra benefits, ideal, generally considered) that v3.1.0
 copies from its inputs.
 
+[data-v3.3](https://github.com/omarmahmoud-h2o/FA_paraphraser/releases/tag/data-v3.3) has
+`t5_train_V3_concise_v2_raw.jsonl` for T5Gemma: the same pairs and held-out split, unmasked. Responses and rewrites are
+kept exactly as written (`^ID^` citations, `<card>` blocks, `<PROD_DISCLAIMER>`, newlines), with the `concise_v2_raw`
+instruction that names those markers. Built with `t5_rewrite_template.py --no-mask`; not for Flan-T5, whose vocabulary
+lacks `<`, `^` and newlines.
+
 After unzipping, the model is in `outputs/t5-compliance-rewriter-v3/final`. Without `--model`, `infer_t5.py` uses the most
 recently trained `outputs/*/final`, with the input/output length limits that model was trained with.
 
@@ -173,11 +179,16 @@ of the model's chat template and the rewrite is the model's answer. Gemma's toke
 `[NL]` becomes a real newline, and T5Gemma is not limited to 512 input tokens, so no input is cut
 (the longest data-v3.2 input is 523 Gemma tokens). It trains in bf16 on Ampere or newer GPUs and in fp32
 elsewhere (T4, P100), because Gemma models overflow in fp16. The T5Gemma repos are gated: accept the
-Gemma licence on the model page first. `infer_t5.py` reads the prompt format from `training_summary.json`.
+Gemma licence on the model page first. `infer_t5.py` reads the prompt format and masking from `training_summary.json`.
+
+With unmasked data (data-v3.3) T5Gemma trains on the text exactly as written, with no placeholders. T5Gemma-S has
+about 50M parameters outside its 256k-token embeddings (Flan-T5-base about 198M) and garbles unseen responses;
+T5Gemma-B (591M in total) is the size comparable to Flan-T5-base.
 
 ```bash
-uv run train_t5gemma.py --data t5_train_V3_concise_v2.jsonl --no-push
-uv run train_t5gemma.py --data t5_train_V3_concise_v2.jsonl --model google/t5gemma-s-s-ul2-it
+uv run train_t5gemma.py --data t5_train_V3_concise_v2_raw.jsonl --model google/t5gemma-b-b-prefixlm-it \
+    --batch-size 1 --grad-accum 16 --gradient-checkpointing
+uv run train_t5gemma.py --data t5_train_V3_concise_v2.jsonl --no-push      # masked data, T5Gemma-S
 ```
 
 ## Known limitations (v2)
