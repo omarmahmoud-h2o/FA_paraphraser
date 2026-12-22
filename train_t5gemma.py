@@ -17,7 +17,7 @@ eval_samples.json and a copy of t5_rewrite_template.py.
 
 Instruction tuning. Each example's input_text (instruction + response, exactly as built by
 t5_rewrite_template.py) is the user turn of the model's chat template, so the encoder sees
-    <bos><start_of_turn>user\\n{instruction} response: {response}<end_of_turn>\\n<start_of_turn>model\\n
+    <start_of_turn>user\\n{instruction} response: {response}<end_of_turn>\\n<start_of_turn>model\\n
 and the decoder learns to answer with the rewrite: labels are the target tokens + <eos>, and the
 decoder starts from <bos> (config.decoder.bos_token_id), as in the -it checkpoints. Use an -it
 checkpoint (google/t5gemma-s-s-prefixlm-it, -ul2-it); a checkpoint without a chat template
@@ -199,7 +199,9 @@ class Prompter:
                                             add_generation_prompt=True)
 
     def source_ids(self, input_text):
-        # The chat template already writes <bos>; plain text gets the tokenizer's own specials.
+        # Chat: the template's text exactly, no specials added. T5Gemma's template has no <bos> (unlike
+        # Gemma 2's), so the encoder input starts at <start_of_turn>, as in the model card's
+        # apply_chat_template(..., tokenize=True). Plain text gets the tokenizer's own specials.
         return self.tok(self.source(input_text), add_special_tokens=self.format == "plain")["input_ids"]
 
     def target_ids(self, target_text):
