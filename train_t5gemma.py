@@ -58,6 +58,12 @@ os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 os.environ.setdefault("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "1.0")
 os.environ.setdefault("PYTORCH_MPS_LOW_WATERMARK_RATIO", "0.8")
+# One GPU unless launched with torchrun / accelerate launch. On a machine with several GPUs (Kaggle's
+# 2x T4) the Trainer would otherwise wrap the model in nn.DataParallel: the effective batch silently
+# doubles, and evaluation crashes gathering T5Gemma's outputs from the GPUs.
+_ONE_GPU = "LOCAL_RANK" not in os.environ and "," in os.environ.get("CUDA_VISIBLE_DEVICES", "0,")
+if _ONE_GPU:
+    os.environ["CUDA_VISIBLE_DEVICES"] = (os.environ.get("CUDA_VISIBLE_DEVICES") or "0").split(",")[0] or "0"
 
 import torch
 from huggingface_hub import HfApi
@@ -313,7 +319,8 @@ def main():
     a.hub_model_id = a.hub_model_id or run_name
     device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
     gpu = f" ({torch.cuda.get_device_name(0)})" if device == "cuda" else ""
-    print(f"device: {device}{gpu}  torch {torch.__version__}")
+    print(f"device: {device}{gpu}  torch {torch.__version__}"
+          + (f"  (GPU {os.environ['CUDA_VISIBLE_DEVICES']} only; torchrun for several)" if device == "cuda" and _ONE_GPU else ""))
     if device == "mps" and a.gradient_checkpointing:
         sys.exit("--gradient-checkpointing gives wrong gradients on MPS (dropout masks differ in the "
                  "recomputed pass). Use a smaller batch instead, e.g. --batch-size 1 --grad-accum 16.")
@@ -363,6 +370,9 @@ def main():
     model = AutoModelForSeq2SeqLM.from_pretrained(a.model, config=config, dtype=torch.float32,
                                                   attn_implementation="eager")
     model.generation_config.eos_token_id = stop_token_ids(tok)
+    # No KV cache in training/eval forward passes: it is only for generate() (which reads
+    # generation_config.use_cache), costs memory, and is switched back on before saving.
+    model.config.use_cache = model.config.decoder.use_cache = False
     n_params = sum(p.numel() for p in model.parameters())
     print(f"model: {model.config.model_type}, {n_params / 1e6:.0f}M parameters, precision {a.precision}, "
           f"dropout {a.dropout}")
@@ -427,6 +437,7 @@ def main():
     print(f"best eval loss: {eval_metrics['eval_loss']:.4f}")
 
     final_dir = Path(a.output_dir) / "final"
+    trainer.model.config.use_cache = trainer.model.config.decoder.use_cache = True
     trainer.save_model(str(final_dir))
     tok.save_pretrained(str(final_dir))
     (final_dir / "t5_rewrite_template.py").write_text((HERE / "t5_rewrite_template.py").read_text())
