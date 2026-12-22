@@ -39,6 +39,9 @@ training data, so three guards keep generation within that range:
   - Loop guard: generation stops when a sentence or line of 5+ words is repeated right after
     itself or appears 3 times (more often than in the input), or when [NL] repeats 4+ times;
     the output is cut where the repetition starts and flagged.
+T5Gemma models (train_t5gemma.py; training_summary.json "architecture": "t5gemma") get the same
+template input with real newlines instead of [NL] and wrapped in the chat template, as in training;
+their output newlines are turned back into [NL] before the loop guard and unmasking.
 Every result has a needs_review flag: marker issues, a trimmed loop, an echoed prompt, a hit
 output limit or a truncated input. Questions are only passed to models trained with them
 (training_summary.json question_rate; the v1/v2 data has none).
@@ -164,8 +167,9 @@ class LoopAndLengthStop(StoppingCriteria):
     token ends a sentence or line). Works for greedy and beam search: rows are grouped per
     example (1 row each in greedy, 2 x beams candidates each in beam search)."""
 
-    def __init__(self, tok, limits, stats, unit_end):
+    def __init__(self, tok, limits, stats, unit_end, from_model=lambda t: t):
         self.tok, self.limits, self.stats, self.unit_end = tok, limits, stats, unit_end
+        self.from_model = from_model
 
     def __call__(self, input_ids, scores, **kwargs):
         n = input_ids.shape[0]
@@ -178,7 +182,7 @@ class LoopAndLengthStop(StoppingCriteria):
             if gen_len >= self.limits[ex]:
                 done[r] = True
             elif last[r] < len(self.unit_end) and self.unit_end[last[r]]:
-                text = self.tok.decode(input_ids[r], skip_special_tokens=True)
+                text = self.from_model(self.tok.decode(input_ids[r], skip_special_tokens=True))
                 done[r] = find_loop(text, self.stats[ex]) is not None
         return torch.tensor(done, dtype=torch.bool, device=input_ids.device)
 
@@ -267,13 +271,24 @@ class Rewriter:
         self.device = ("cuda" if torch.cuda.is_available() else
                        "mps" if torch.backends.mps.is_available() else "cpu")
         self.tok = AutoTokenizer.from_pretrained(a.model)
-        self.model = AutoModelForSeq2SeqLM.from_pretrained(a.model, dtype=torch.float32).to(self.device).eval()
-        missing = [t for t in ("[NL]", "[CIT1]") if t not in self.tok.get_vocab()]
-        if missing:
-            sys.exit(f"Tokenizer lacks the placeholder tokens {missing}; is this the fine-tuned model?")
+        # T5Gemma (train_t5gemma.py): chat-template input, real newlines, no added placeholder tokens.
+        self.t5gemma = info.get("architecture") == "t5gemma"
+        self.chat = info.get("prompt_format") == "chat"
+        self.native_nl = info.get("newlines") == "native"
+        load_kwargs = {"attn_implementation": "eager"} if self.t5gemma else {}  # no SDPA (softcapping)
+        self.model = AutoModelForSeq2SeqLM.from_pretrained(a.model, dtype=torch.float32, **load_kwargs)
+        self.model = self.model.to(self.device).eval()
+        if not self.t5gemma:
+            missing = [t for t in ("[NL]", "[CIT1]") if t not in self.tok.get_vocab()]
+            if missing:
+                sys.exit(f"Tokenizer lacks the placeholder tokens {missing}; is this the fine-tuned model?")
+        self.stop_ids = [self.tok.eos_token_id]
+        eot = self.tok.convert_tokens_to_ids("<end_of_turn>") if self.chat else None
+        if isinstance(eot, int) and eot != self.tok.unk_token_id:
+            self.stop_ids.append(eot)
         # Token ids that end a sentence or line: the loop guard only checks after these.
         pieces = self.tok.convert_ids_to_tokens(list(range(len(self.tok))))
-        self.unit_end = [bool(p) and (p == "[NL]" or any(c in p for c in ".!?")) for p in pieces]
+        self.unit_end = [bool(p) and (p == "[NL]" or "\n" in p or any(c in p for c in ".!?")) for p in pieces]
         chunking = "off" if a.no_chunk else f"above {self.trained_source_len} input tokens, {a.chunk_tokens} per chunk"
         print(f"model: {a.model}  device: {self.device}  instruction: {self.instruction}  beams: {a.num_beams}  "
               f"questions: {'used' if self.use_question else 'ignored (model trained without them)'}\n"
@@ -283,11 +298,28 @@ class Rewriter:
     def ntok(self, text):
         return len(self.tok(text, verbose=False)["input_ids"])
 
+    def model_text(self, text):
+        """Template input -> the text the model was trained on (same for Flan-T5/LongT5)."""
+        if self.native_nl:
+            text = re.sub(r" ?\[NL\] ?", "\n", text)
+        if self.chat:
+            text = self.tok.apply_chat_template([{"role": "user", "content": text}], tokenize=False,
+                                                add_generation_prompt=True)
+        return text
+
+    def from_model(self, text):
+        """Model output -> masked template text: real newlines back to [NL] (T5Gemma)."""
+        return re.sub(r"[ \t]*\n[ \t]*", " [NL] ", text).strip() if self.native_nl else text
+
+    def ntok_model(self, text):
+        """Tokens of a template input as the model sees it."""
+        return len(self.tok(self.model_text(text), add_special_tokens=not self.chat, verbose=False)["input_ids"])
+
     def plan(self, response, question):
         """Split a response into [(raw chunk, separator after it)]; one chunk if it fits."""
         response = response.strip()
         build = lambda text: self.tpl.build_input(text, question or None, self.instruction)[0]
-        if self.a.no_chunk or self.ntok(build(response)) <= self.trained_source_len:
+        if self.a.no_chunk or self.ntok_model(build(response)) <= self.trained_source_len:
             return [(response, "")]
         # Budget on the response only: the instruction (and any question) is the same in every chunk.
         fits = lambda text: self.ntok(self.tpl.mask(text)[0]) <= self.a.chunk_tokens
@@ -354,7 +386,7 @@ class Rewriter:
                 text, mapping = self.tpl.build_input(raw, q or None, self.instruction)
                 masked_resp = text.split(" response: ", 1)[-1]
                 job = {"resp": i, "raw": raw, "text": text, "mapping": mapping,
-                       "n_in": self.ntok(text), "stats": text_stats(masked_resp),
+                       "n_in": self.ntok_model(text), "stats": text_stats(masked_resp),
                        "limit": min(self.a.max_new_tokens,
                                     math.ceil(OUTPUT_RATIO * self.ntok(masked_resp)) + OUTPUT_EXTRA),
                        "marker_only": re.fullmatch(r"(?:\s|\[NL\]|" + _PH + r")*", masked_resp) is not None}
@@ -367,16 +399,18 @@ class Rewriter:
         todo.sort(key=lambda j: -j["n_in"])
         for start in range(0, len(todo), self.a.batch_size):
             batch = todo[start : start + self.a.batch_size]
-            enc = self.tok([j["text"] for j in batch], return_tensors="pt", padding=True, truncation=True,
-                           max_length=self.a.max_source_len)
+            enc = self.tok([self.model_text(j["text"]) for j in batch], return_tensors="pt", padding=True,
+                           truncation=True, max_length=self.a.max_source_len, add_special_tokens=not self.chat)
             limits = [j["limit"] for j in batch]
             stop = StoppingCriteriaList()
             if not self.a.no_loop_guard:
-                stop.append(LoopAndLengthStop(self.tok, limits, [j["stats"] for j in batch], self.unit_end))
+                stop.append(LoopAndLengthStop(self.tok, limits, [j["stats"] for j in batch], self.unit_end,
+                                              self.from_model))
             out = self.model.generate(**enc.to(self.device), num_beams=self.a.num_beams,
                                       max_new_tokens=max(limits), stopping_criteria=stop,
-                                      no_repeat_ngram_size=self.a.no_repeat_ngram_size)
-            decoded = self.tok.batch_decode(out, skip_special_tokens=True)
+                                      no_repeat_ngram_size=self.a.no_repeat_ngram_size,
+                                      eos_token_id=self.stop_ids)
+            decoded = [self.from_model(t) for t in self.tok.batch_decode(out, skip_special_tokens=True)]
             for k, (j, text) in enumerate(zip(batch, decoded)):
                 cut = None if self.a.no_loop_guard else find_loop(text, j["stats"])
                 if cut is not None:
@@ -384,7 +418,7 @@ class Rewriter:
                 echo = " | response: " in text or text.lstrip().startswith(self.tpl.TASK_PREFIX)
                 output, invented = self.postprocess(text, j["mapping"])
                 j.update(output=output, invented=invented, looped=cut is not None, echo=echo,
-                         hit=cut is None and self.tok.eos_token_id not in out[k].tolist())
+                         hit=cut is None and not set(self.stop_ids) & set(out[k].tolist()))
 
         results = []
         for i, chunks in enumerate(plans):

@@ -8,7 +8,8 @@ general or personal financial advice (RG 244 / RG 255), while keeping citation m
 | --- | --- |
 | `t5_rewrite_template.py` | Builds the T5 input/target template and masks markers as placeholder tokens; turns the CSV into `t5_train.jsonl` |
 | `train_t5.py` | Fine-tunes on Apple-silicon (MPS), an NVIDIA GPU or CPU and optionally pushes to the Hugging Face Hub |
-| `infer_t5.py` | Rewrites a single response, an interactive session, or a whole CSV |
+| `train_t5gemma.py` | Instruction-tunes T5Gemma (`google/t5gemma-*-it`) on the same data and split (experimental) |
+| `infer_t5.py` | Rewrites a single response, an interactive session, or a whole CSV (Flan-T5, LongT5 and T5Gemma models) |
 | `colab_train.ipynb` | Runs `train_t5.py` on a Colab GPU (T4, L4, A100) |
 | `benchmark_infer.py` | Times inference on CPU vs GPU (greedy and beam search, normal and long inputs) |
 
@@ -164,6 +165,20 @@ batch 2 × gradient accumulation 8, 8 epochs, keeping the checkpoint with the lo
   scaling on and saves it with the model. Over 60 steps this gave a held-out loss of 5.3 instead of 15.2.
 - The LongT5 repos ship no tokenizer config, so the pad, end-of-sequence and unknown tokens aren't
   registered. The script registers them so padding works and decoded text has no `<pad>`/`</s>`.
+
+### T5Gemma (experimental)
+`train_t5gemma.py` instruction-tunes T5Gemma (default `google/t5gemma-s-s-prefixlm-it`, 312M parameters)
+on the same JSONL and the same held-out pairs as `train_t5.py`. Each template input becomes the user turn
+of the model's chat template and the rewrite is the model's answer. Gemma's tokenizer has newlines, so
+`[NL]` becomes a real newline, and T5Gemma is not limited to 512 input tokens, so no input is cut
+(the longest data-v3.2 input is 523 Gemma tokens). It trains in bf16 on Ampere or newer GPUs and in fp32
+elsewhere (T4, P100), because Gemma models overflow in fp16. The T5Gemma repos are gated: accept the
+Gemma licence on the model page first. `infer_t5.py` reads the prompt format from `training_summary.json`.
+
+```bash
+uv run train_t5gemma.py --data t5_train_V3_concise_v2.jsonl --no-push
+uv run train_t5gemma.py --data t5_train_V3_concise_v2.jsonl --model google/t5gemma-s-s-ul2-it
+```
 
 ## Known limitations (v2)
 - Held-out results: output markers matched the target's in 99% of 202 examples, and 5% of outputs
