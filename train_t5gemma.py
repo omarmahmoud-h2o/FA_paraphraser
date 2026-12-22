@@ -191,6 +191,11 @@ class Prompter:
             sys.exit("--prompt-format chat, but this tokenizer has no chat template (use an -it checkpoint)")
         self.tok, self.format, self.keep_nl = tok, prompt_format, keep_nl
         self.masked, self.prefix = masked, instruction_text + " " if instruction_text else ""
+        # Targets end the model turn as the -it checkpoints do: <end_of_turn><eos>. Only in chat
+        # format, and only if the tokenizer has the token (else it would become <unk>).
+        eot = tok.convert_tokens_to_ids("<end_of_turn>") if prompt_format == "chat" else None
+        has_eot = isinstance(eot, int) and eot != tok.unk_token_id
+        self.end_ids = ([eot] if has_eot else []) + [tok.eos_token_id]
 
     def text(self, s):
         """Target text: [NL] placeholders become newlines (masked data); unmasked text as written."""
@@ -216,24 +221,20 @@ class Prompter:
         return self.tok(self.source(input_text), add_special_tokens=self.format == "plain")["input_ids"]
 
     def target_ids(self, target_text):
-        ids = self.tok(
-            self.text(target_text),
-            add_special_tokens=False
-        )["input_ids"]
+        # No <bos> (the decoder starts from it); end with end_ids so the model learns to stop.
+        return self.tok(self.text(target_text), add_special_tokens=False)["input_ids"] + self.end_ids
 
-        eot_id = self.tok.convert_tokens_to_ids("<end_of_turn>")
 
-        return ids + [eot_id, self.tok.eos_token_id]
 class Seq2SeqData(torch.utils.data.Dataset):
     def __init__(self, rows, prompter, max_src, max_tgt):
         self.items, self.truncated = [], 0
-        eos = prompter.tok.eos_token_id
+        end = prompter.end_ids
         for r in rows:
             src, tgt = prompter.source_ids(r["input_text"]), prompter.target_ids(r["target_text"])
             if len(src) > max_src or len(tgt) > max_tgt:
                 self.truncated += 1
                 src = src[:max_src]
-                tgt = tgt[: max_tgt - 1] + [eos] if len(tgt) > max_tgt else tgt
+                tgt = tgt[: max_tgt - len(end)] + end if len(tgt) > max_tgt else tgt
             self.items.append({"input_ids": src, "attention_mask": [1] * len(src), "labels": tgt})
 
     def __len__(self):
