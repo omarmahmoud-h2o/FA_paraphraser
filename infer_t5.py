@@ -384,7 +384,8 @@ class Rewriter:
         for i, (chunks, q) in enumerate(zip(plans, questions)):
             for raw, _ in chunks:
                 text, mapping = self.tpl.build_input(raw, q or None, self.instruction)
-                masked_resp = text.split(" response: ", 1)[-1]
+                # Not text.split(" response: "): the concise instructions contain "response:" too.
+                masked_resp = self.tpl.mask(raw)[0]
                 job = {"resp": i, "raw": raw, "text": text, "mapping": mapping,
                        "n_in": self.ntok_model(text), "stats": text_stats(masked_resp),
                        "limit": min(self.a.max_new_tokens,

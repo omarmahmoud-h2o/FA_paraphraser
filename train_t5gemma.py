@@ -343,8 +343,8 @@ def main():
 
     train_rows, eval_rows = load_split(a.data, a.eval_ratio, a.seed)
     instruction = detect_instruction(train_rows + eval_rows)
-    question_rate = sum(" question: " in r["input_text"].split(" response: ", 1)[0]
-                        for r in train_rows) / max(1, len(train_rows))
+    # " | response: " only appears in the with-question template (the instruction can contain "response:").
+    question_rate = sum(" | response: " in r["input_text"] for r in train_rows) / max(1, len(train_rows))
     print(f"{len(train_rows)} train / {len(eval_rows)} eval pairs, instruction: {instruction}, "
           f"inputs with a question: {question_rate:.0%}")
 
